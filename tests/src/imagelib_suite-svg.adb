@@ -393,7 +393,11 @@ package body Imagelib_Suite.SVG is
          Noise_Count : Natural := 1;
          Hostile : Unbounded_String;
          Shaping : Unbounded_String;
-         type Documents is array (Positive range <>) of Unbounded_String;
+         type Document is record
+            Text : Unbounded_String;
+            Side : Positive := 512;
+         end record;
+         type Documents is array (Positive range <>) of Document;
       begin
          for I in 1 .. 400 loop
             Append (Kernel, " 1");
@@ -436,7 +440,9 @@ package body Imagelib_Suite.SVG is
             & "<feConvolveMatrix order='20' kernelMatrix='" & To_String (Kernel) & "'/>"
             & "<feOffset dx='1e30' dy='-1e30'/></filter><rect width='30' height='30' filter='url(#f)'/></svg>");
          --  Noise of a billion octaves at frequencies from the tiny to the
-         --  huge, displaced and lit by huge amounts, and lights everywhere.
+         --  huge, displaced and lit by huge amounts, and lights everywhere;
+         --  drawn small, so that every one of the four filters runs whole
+         --  rather than the first spending the work budget.
          Append (Noise, Head);
          for Frequency of Name_List'[new String'("1e-300"), new String'("1e300"), new String'("0.05 1e300"),
                                      new String'("1e9")]
@@ -469,21 +475,26 @@ package body Imagelib_Suite.SVG is
          end loop;
          Append (Hostile, "</svg>");
          --  A huge run to shape: Arabic, Hebrew, brackets, combining marks
-         --  and unbalanced bidi controls, overridden right to left.
+         --  and unbalanced bidi controls, overridden right to left -- some
+         --  36,000 characters, shaped and laid out but not filled, as
+         --  filling a line that long is the scan converter's work, not the
+         --  shaper's. (Words has more characters than a text may hold.)
          Append (Shaping, Head & "<text x='40' y='20' font-family='sans-serif' direction='rtl' "
-                 & "unicode-bidi='isolate-override'>");
-         for I in 1 .. 6_000 loop
+                 & "unicode-bidi='isolate-override' fill='none'>");
+         for I in 1 .. 2_000 loop
             Append (Shaping, "&#x633;&#x644;&#x627;&#x645; ab(&#x5E9;&#x5DC;[)e&#x301;&#x323;&#x202B;&#x2067;"
                     & "&#x644;&#x627;");
          end loop;
          Append (Shaping, "</text></svg>");
-         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise, Hostile, Shaping] loop
+         for Bomb of Documents'[(Huge, 512), (Blurs, 512), (Results, 512), (Tiles, 512), (Words, 512), (Noise, 64),
+                                (Hostile, 512), (Shaping, 512)]
+         loop
             declare
                Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
                Img    : Imagelib.Image;
                Status : Imagelib.Outcome;
             begin
-               Imagelib.Decode (Bytes (To_String (Document)), Img, Status, Max_Side => 512);
+               Imagelib.Decode (Bytes (To_String (Bomb.Text)), Img, Status, Max_Side => Bomb.Side);
                Assert (Status = Imagelib.Decoded, "a filter bomb is drawn, got " & Status'Image);
                Assert (Ada.Calendar.Clock - Start < 10.0, "a filter bomb is cut short");
             end;

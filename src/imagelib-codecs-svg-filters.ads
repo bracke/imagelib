@@ -29,9 +29,9 @@ private package Imagelib.Codecs.SVG.Filters is
 
    --  What the filtering may still spend, in pixels processed, over a whole
    --  drawing: each primitive costs at least the canvas's pixel count, a
-   --  blur six times it; a canvas of a million pixels gets some sixteen
-   --  blurs, a second or so of work.
-   Max_Work : constant := 100_000_000;
+   --  blur six times it; a canvas of a million pixels gets some eight
+   --  blurs, half a second or so of work.
+   Max_Work : constant := 50_000_000;
 
    --  Run a filter over an element's layer.
    --

@@ -7,6 +7,7 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
 
+with Imagelib.Buffers;
 with Imagelib.Codecs.SVG.CSS;
 with Imagelib.Codecs.SVG.Filters;
 with Imagelib.Codecs.SVG.Fonts;
@@ -2892,28 +2893,35 @@ package body Imagelib.Codecs.SVG.Drawing is
 
       --  Out as straight alpha, through 8-bit premultiplied as cairo holds
       --  it, so edges round as librsvg's do.
-      Result := Blank (W, H);
       declare
          C : Raster.Float_Array renames Canvas.Data.all;
+
+         procedure Copy (Data : in out Byte_Array) is
+            use type Ada.Streams.Stream_Element_Offset;
+            Base : constant Ada.Streams.Stream_Element_Offset := Data'First;
+         begin
+            for I in 0 .. Pixels - 1 loop
+               declare
+                  K : constant Natural := 4 * I;
+                  O : constant Ada.Streams.Stream_Element_Offset := Base + Ada.Streams.Stream_Element_Offset (K);
+                  A : constant Integer := Integer (Float'Min (1.0, Float'Max (0.0, C (K + 3))) * 255.0);
+               begin
+                  if A > 0 then
+                     for Channel in 0 .. 2 loop
+                        declare
+                           V : constant Integer :=
+                             Integer'Min (A, Integer (Float'Min (1.0, Float'Max (0.0, C (K + Channel))) * 255.0));
+                        begin
+                           Data (O + Ada.Streams.Stream_Element_Offset (Channel)) := Byte ((V * 255 + A / 2) / A);
+                        end;
+                     end loop;
+                     Data (O + 3) := Byte (A);
+                  end if;
+               end;
+            end loop;
+         end Copy;
       begin
-         for I in 0 .. Pixels - 1 loop
-            declare
-               K : constant Natural := 4 * I;
-               A : constant Integer := Integer (Float'Min (1.0, Float'Max (0.0, C (K + 3))) * 255.0);
-            begin
-               if A > 0 then
-                  for Channel in 0 .. 2 loop
-                     declare
-                        V : constant Integer :=
-                          Integer'Min (A, Integer (Float'Min (1.0, Float'Max (0.0, C (K + Channel))) * 255.0));
-                     begin
-                        Result.Pixels.Replace_Element (K + Channel, Byte ((V * 255 + A / 2) / A));
-                     end;
-                  end loop;
-                  Result.Pixels.Replace_Element (K + 3, Byte (A));
-               end if;
-            end;
-         end loop;
+         Imagelib.Buffers.Fill (Result, W, H, Copy'Access);
       end;
       Status := Decoded;
    exception

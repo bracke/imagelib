@@ -17,6 +17,10 @@ breeze-*.svg, breeze-dark-*.svg
 Humanity-*.svg
   From the Humanity icon theme (https://launchpad.net/humanity), by Daniel
   Fore, Jonian Guveli and K. Vishnoo Charan Reddy. Licensed under GPL-2.
+  Humanity-applications-science.svg and Humanity-applications-photography.svg
+  (categories, blur filters), Humanity-folder-templates.svg (places, text)
+  and Humanity-accessories-dictionary.svg (text) are as installed by the
+  humanity-icon-theme package.
 
 The *.rgba.gz files beside them are those icons as librsvg renders them, and
 are under the same licences as the icons they render.

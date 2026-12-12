@@ -201,7 +201,9 @@ package body Imagelib_Suite.SVG is
       new String'("Adwaita-x-office-presentation.svg"),
       new String'("breeze-system-file-manager.svg"),
       new String'("breeze-systemsettings.svg"),
-      new String'("Humanity-accessories-calculator.svg")];
+      new String'("Humanity-accessories-calculator.svg"),
+      --  Blurred shadows and highlights.
+      new String'("Humanity-applications-science.svg"), new String'("Humanity-applications-photography.svg")];
 
    Features : constant Name_List :=
      [new String'("arcs.svg"), new String'("joins.svg"), new String'("caps.svg"), new String'("dashes.svg"),
@@ -535,7 +537,9 @@ package body Imagelib_Suite.SVG is
       --  the reason printed. Glyph outlines are read exactly, so text holds
       --  to the features' bounds: what differs is the scan conversion of
       --  curves, as for any path.
-      procedure Check_With (Fixture : String; Files : String) is
+      Sides : constant array (1 .. 3) of Positive := [16, 48, 128];
+
+      procedure Check_With (Fixture : String; Files : String; Side : Positive := 48; Real_Icon : Boolean := False) is
          First : Positive := Files'First;
       begin
          for I in Files'Range loop
@@ -551,7 +555,11 @@ package body Imagelib_Suite.SVG is
                First := I + 1;
             end if;
          end loop;
-         Check ("svg/" & Fixture, 48, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
+         if Real_Icon then
+            Check ("svg/" & Fixture, Side, Mean_Max => 2.0, Max_Max => 96, Gzipped => True);
+         else
+            Check ("svg/" & Fixture, Side, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
+         end if;
       end Check_With;
    begin
       Check_With ("text.svg", "DejaVuSans.ttf DejaVuSans-Bold.ttf DejaVuSans-Oblique.ttf");
@@ -560,6 +568,12 @@ package body Imagelib_Suite.SVG is
       --  expected image was drawn on.
       Check_With ("text-generic.svg", "NotoSans-Regular.ttf NotoSerif-Bold.ttf DejaVuSansMono-Oblique.ttf "
                   & "LiberationSerif-Regular.ttf LiberationSans-Regular.ttf DejaVuSans.ttf");
+      --  Real icons with text, held to the real icons' bounds: Bitstream
+      --  Vera Sans (so DejaVu Sans) and Serif (so Noto Serif).
+      for Side of Sides loop
+         Check_With ("real/Humanity-folder-templates.svg", "DejaVuSans.ttf", Side, Real_Icon => True);
+         Check_With ("real/Humanity-accessories-dictionary.svg", "NotoSerif-Regular.ttf", Side, Real_Icon => True);
+      end loop;
    end Test_Text;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is

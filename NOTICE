@@ -1,4 +1,6 @@
-imagelib is MIT-licensed (see LICENSE). Parts of it are derived from other work:
+imagelib is MIT-licensed (see LICENSE). Parts of it are derived from other work,
+and the real icons among its SVG test fixtures keep their themes' licences
+(tests/fixtures/svg/real/NOTICE):
 
 The WebP decoder (src/imagelib-codecs-webp-*) follows libwebp closely -- its
 VP8 tables, boolean decoder, fancy upsampling and fixed-point colour

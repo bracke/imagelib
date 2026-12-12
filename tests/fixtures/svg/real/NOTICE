@@ -1,0 +1,22 @@
+Test fixtures only: these icons are not part of imagelib and are not built
+into it. They are copied unchanged from freedesktop icon themes so the SVG
+renderer can be compared with librsvg on real artwork, and each stays under
+its own theme's licence, not imagelib's MIT licence. None is an application
+logo.
+
+Adwaita-*.svg
+  From adwaita-icon-theme (https://gitlab.gnome.org/GNOME/adwaita-icon-theme),
+  by the GNOME Project's artists (Jakub Steiner, Lapo Calamandrei, Hylke Bons
+  and others). Licensed under CC-BY-SA-3.0 or LGPL-3.
+
+breeze-*.svg, breeze-dark-*.svg
+  From breeze-icons (https://invent.kde.org/frameworks/breeze-icons),
+  Copyright 2014 Uri Herrera and the KDE Visual Design Group. Licensed under
+  LGPL-3 or later.
+
+Humanity-*.svg
+  From the Humanity icon theme (https://launchpad.net/humanity), by Daniel
+  Fore, Jonian Guveli and K. Vishnoo Charan Reddy. Licensed under GPL-2.
+
+The *.rgba.gz files beside them are those icons as librsvg renders them, and
+are under the same licences as the icons they render.

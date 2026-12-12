@@ -164,7 +164,7 @@ package body Imagelib_Suite.SVG is
    type Name_Access is access constant String;
    type Name_List is array (Positive range <>) of Name_Access;
 
-   --  Freedesktop theme icons (Adwaita, Breeze, hicolor apps, Humanity),
+   --  Freedesktop theme icons (Adwaita, Breeze, Humanity; no application logos),
    --  chosen for what they use between them: linear and radial gradients
    --  with href chains, clip paths, masks through colour-matrix filters,
    --  Breeze's ColorScheme style classes, use, dashes, strokes of every
@@ -188,14 +188,14 @@ package body Imagelib_Suite.SVG is
       new String'("breeze-korg-todo.svg"),
       new String'("breeze-subtitlecomposer.svg"),
       new String'("breeze-tool_elliptical_selection.svg"),
-      new String'("hicolor-kate.svg"),
-      new String'("hicolor-libreoffice-chart.svg"),
-      new String'("hicolor-orca.svg"),
-      new String'("hicolor-org.gnome.Devhelp.svg"),
-      new String'("hicolor-org.gnome.Meld.svg"),
-      new String'("hicolor-org.kde.qrca.svg"),
-      new String'("hicolor-proton-vpn-logo.svg"),
-      new String'("hicolor-texstudio.svg"),
+      new String'("Adwaita-application-x-firmware.svg"),
+      new String'("Adwaita-audio-headset.svg"),
+      new String'("Adwaita-camera-web.svg"),
+      new String'("Adwaita-input-gaming.svg"),
+      new String'("Adwaita-media-optical.svg"),
+      new String'("Adwaita-x-office-presentation.svg"),
+      new String'("breeze-system-file-manager.svg"),
+      new String'("breeze-systemsettings.svg"),
       new String'("Humanity-accessories-calculator.svg")];
 
    Features : constant Name_List :=
@@ -394,7 +394,7 @@ package body Imagelib_Suite.SVG is
       Status : Imagelib.Outcome;
       Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
    begin
-      Imagelib.Decode (S.Read ("svg/real/hicolor-orca.svg"), Img, Status, Max_Side => 1024);
+      Imagelib.Decode (S.Read ("svg/real/Adwaita-audio-headset.svg"), Img, Status, Max_Side => 1024);
       Assert (Status = Imagelib.Decoded and then Img.Width = 1024, "drawn at 1024");
       --  Optimised it takes a few hundredths; this bound holds even for an
       --  unoptimised build with every check on.

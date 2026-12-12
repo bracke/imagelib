@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      ALIRE_NONINTERACTIVE: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        # The runner set jpeglib and giflib use. macos-15-intel is deliberate:
+        # gnat_native=15.2.1 is pinned through Alire and is not available for
+        # the arm64 macOS runner. imagelib links no C library, so no runner
+        # installs anything beyond Alire's toolchain.
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    steps:
+      - name: Check out imagelib
+        uses: actions/checkout@v7
+        with:
+          path: imagelib
+
+      - name: Check out sibling crates (transitive pin closure)
+        uses: bracke/project_tools/.github/actions/checkout-ada-siblings@main
+        with:
+          root: imagelib
+
+      - name: Release manifest matches alire.toml
+        if: runner.os == 'Linux'
+        working-directory: imagelib
+        shell: bash
+        run: python3 tools/release_check.py
+
+      - name: Set up Alire
+        uses: alire-project/setup-alire@v6
+        with:
+          toolchain: gnat_native=15.2.1 gprbuild=25.0.1
+
+      - name: Raise Alire solver timeout so slow runners get a complete solution
+        shell: bash
+        run: alr settings --global --set solver.timeout 600
+
+      - name: Build library
+        working-directory: imagelib
+        shell: bash
+        run: alr --non-interactive build
+
+      - name: Build and run the test suite
+        # A hang fails this step with its name, not the whole job.
+        timeout-minutes: 20
+        working-directory: imagelib/tests
+        shell: bash
+        run: |
+          alr --non-interactive build
+          if [ -f bin/imagelib_tests.exe ]; then
+            ./bin/imagelib_tests.exe
+          else
+            ./bin/imagelib_tests
+          fi

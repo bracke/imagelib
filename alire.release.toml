@@ -1,0 +1,31 @@
+name = "imagelib"
+description = "Native Ada image decoding (PNG, JPEG, GIF, TIFF, WebP, SVG...) to RGBA"
+version = "0.1.0-dev"
+
+authors = ["Bent Bracke"]
+maintainers = ["Bent Bracke <bent@bracke.dk>"]
+maintainers-logins = ["bracke"]
+licenses = "MIT"
+website = "https://github.com/bracke/imagelib"
+long-description = "imagelib decodes the raster formats a desktop application meets -- PNG, JPEG, GIF, BMP, ICO, PNM, XPM, TIFF and WebP -- and renders icon-grade SVG, to straight-alpha RGBA scaled to a requested size, under explicit resource limits, in Ada with no C library."
+tags = ["image", "png", "svg", "webp", "tiff", "decoder"]
+
+[[depends-on]]
+gnat_native = "=15.2.1"
+
+[[depends-on]]
+zlib = "^0.1.0"
+
+[[depends-on]]
+jpeglib = "*"
+
+[[depends-on]]
+giflib = "*"
+
+[[depends-on]]
+textrender = "^1.0.0"
+
+[[actions]]
+type = "test"
+directory = "tests"
+command = ["alr", "--non-interactive", "run", "imagelib_tests"]

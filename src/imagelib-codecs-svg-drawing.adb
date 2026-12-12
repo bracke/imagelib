@@ -389,6 +389,7 @@ package body Imagelib.Codecs.SVG.Drawing is
    package Declaration_Lists is new Ada.Containers.Vectors
      (Positive, CSS.Declaration_Vectors.Vector, CSS.Declaration_Vectors."=");
    package Style_Vectors is new Ada.Containers.Vectors (Positive, Styles.Style, Styles."=");
+   package Target_Vectors is new Ada.Containers.Vectors (Positive, Raster.Float_Array_Access, Raster."=");
 
    procedure Draw
      (Doc : XML.Document; Width, Height : Positive; Bounds : Limits; Result : out Image; Status : out Outcome)
@@ -401,6 +402,9 @@ package body Imagelib.Codecs.SVG.Drawing is
       Scratch : Raster.Buffer;
       Target  : Raster.Float_Array_Access;
       Clip    : Raster.Float_Array_Access;
+      --  The layers under the one being drawn, bottom first: what a filter's
+      --  BackgroundImage shows, as librsvg's snapshot of its stack.
+      Under   : Target_Vectors.Vector;
 
       Ids        : Id_Maps.Map;
       Sheet      : CSS.Sheet;
@@ -2026,10 +2030,27 @@ package body Imagelib.Codecs.SVG.Drawing is
                end loop;
             end loop;
          end Paint_Layer;
+         --  BackgroundImage: the layers under this one, each painted over
+         --  those before it.
+         procedure Backdrop (Into : Raster.Float_Array_Access) is
+         begin
+            for T of Under loop
+               for I in 0 .. Pixels - 1 loop
+                  declare
+                     K    : constant Natural := 4 * I;
+                     Keep : constant Float := 1.0 - T (K + 3);
+                  begin
+                     for C in 0 .. 3 loop
+                        Into (K + C) := T (K + C) + Into (K + C) * Keep;
+                     end loop;
+                  end;
+               end loop;
+            end loop;
+         end Backdrop;
       begin
          Filters.Apply
            (Doc, Filter_Node, Layer, W, H, CTM, Box, VP_W, VP_H, Bounds, Filter_Work, Tree_Style'Access,
-            Lookup'Access, Draw_Element'Access, Paint_Layer'Access);
+            Lookup'Access, Draw_Element'Access, Paint_Layer'Access, Backdrop'Access);
       end Run_Filter;
 
       --  Draw an element's content (Content) with its filter (colour
@@ -2087,19 +2108,22 @@ package body Imagelib.Codecs.SVG.Drawing is
             Raster.Allocate (Layer, 4 * Pixels);
             Target := Layer.Data;
             Clip := null;
+            Under.Append (Saved_Target);
             begin
                Content.all;
+               Target := Saved_Target;
+               Clip := Saved_Clip;
+               if Filtered then
+                  Run_Filter (Filter_Node, S, CTM, Cairo_Bounds (N, CTM), Layer.Data.all);
+               end if;
             exception
                when others =>
                   Target := Saved_Target;
                   Clip := Saved_Clip;
+                  Under.Delete_Last;
                   raise;
             end;
-            Target := Saved_Target;
-            Clip := Saved_Clip;
-            if Filtered then
-               Run_Filter (Filter_Node, S, CTM, Cairo_Bounds (N, CTM), Layer.Data.all);
-            end if;
+            Under.Delete_Last;
             if Clip_Node /= No_Node or else Mask_Node /= No_Node or else Clip /= null then
                Raster.Allocate (Factor, Pixels);
                Factor.Data.all := [others => 1.0];

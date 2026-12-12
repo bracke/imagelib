@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feDiffuseLighting: a distant light on a blurred alpha in linearRGB, a
+       point light in sRGB, a spot light with a cone on a flat surface -->
+  <filter id="distant">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="1.5" result="b"/>
+    <feDiffuseLighting in="b" surfaceScale="5" lighting-color="#fc8">
+      <feDistantLight azimuth="45" elevation="40"/>
+    </feDiffuseLighting>
+  </filter>
+  <filter id="point" color-interpolation-filters="sRGB">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="1" result="b"/>
+    <feDiffuseLighting in="b" surfaceScale="3" diffuseConstant="1.3" lighting-color="#8cf">
+      <fePointLight x="28" y="4" z="12"/>
+    </feDiffuseLighting>
+    <feComposite in2="SourceAlpha" operator="in"/>
+  </filter>
+  <filter id="spot" x="0" y="0" width="1" height="1">
+    <feDiffuseLighting lighting-color="#c84" surfaceScale="2">
+      <feSpotLight x="2" y="28" z="20" pointsAtX="20" pointsAtY="46" specularExponent="3" limitingConeAngle="30"/>
+    </feDiffuseLighting>
+  </filter>
+  <circle cx="12" cy="12" r="9" filter="url(#distant)"/>
+  <path d="M27 4h17v17z" fill="#333" filter="url(#point)"/>
+  <rect y="26" width="48" height="22" filter="url(#spot)"/>
+</svg>

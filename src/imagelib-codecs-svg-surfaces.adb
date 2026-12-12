@@ -1,5 +1,7 @@
 with Ada.Numerics.Long_Elementary_Functions;
+with Ada.Numerics;
 with Ada.Unchecked_Deallocation;
+with Interfaces;
 
 package body Imagelib.Codecs.SVG.Surfaces is
 
@@ -969,5 +971,585 @@ package body Imagelib.Codecs.SVG.Surfaces is
       end loop;
       return Result;
    end Tile;
+
+   ---------------------------------------------------------------------------
+   --  feTurbulence
+   ---------------------------------------------------------------------------
+
+   function Turbulence
+     (Width, Height : Natural; Kind : Space; Box : Pixel_Rect; Inverse : Matrix; P : Turbulence_Parameters)
+      return Surface
+   is
+      use Interfaces;
+
+      Result : constant Surface := Blank (Width, Height, Kind);
+      B      : constant Pixel_Rect := Inside (Result, Box);
+
+      Rand_M   : constant := 2_147_483_647;
+      Rand_A   : constant := 16_807;
+      Rand_Q   : constant := 127_773;
+      Rand_R   : constant := 2_836;
+      B_Size   : constant := 256;
+      Perlin_N : constant := 4_096;
+
+      --  Beyond this a coordinate is a whole number: its noise is nought.
+      Whole : constant Real := 2.0 ** 53;
+
+      type Lattice_Array is array (0 .. 2 * B_Size + 1) of Natural;
+      type Gradient_Array is array (0 .. 3, 0 .. 2 * B_Size + 1, 0 .. 1) of Real;
+      type Flag_Array is array (0 .. 3, 0 .. 2 * B_Size + 1) of Boolean;
+
+      Lattice    : Lattice_Array := [others => 0];
+      Gradient   : Gradient_Array := [others => [others => [others => 0.0]]];
+      --  A gradient of length nought, which librsvg divides by: its noise
+      --  is not a number, a channel of nought.
+      Degenerate : Flag_Array := [others => [others => False]];
+      Any_Degenerate : array (0 .. 3) of Boolean := [others => False];
+
+      function Random (Seed : Long_Long_Integer) return Long_Long_Integer is
+         R : Long_Long_Integer := Rand_A * (Seed rem Rand_Q) - Rand_R * (Seed / Rand_Q);
+      begin
+         if R <= 0 then
+            R := R + Rand_M;
+         end if;
+         return R;
+      end Random;
+
+      procedure Initialise is
+         Seed : Long_Long_Integer := Long_Long_Integer (P.Seed);
+      begin
+         if Seed <= 0 then
+            Seed := -(Seed rem (Rand_M - 1)) + 1;
+         end if;
+         if Seed > Rand_M - 1 then
+            Seed := Rand_M - 1;
+         end if;
+         for K in 0 .. 3 loop
+            for I in 0 .. B_Size - 1 loop
+               Lattice (I) := I;
+               for J in 0 .. 1 loop
+                  Seed := Random (Seed);
+                  Gradient (K, I, J) := Real ((Seed rem (2 * B_Size)) - B_Size) / Real (B_Size);
+               end loop;
+               declare
+                  L : constant Real := Sqrt (Gradient (K, I, 0) ** 2 + Gradient (K, I, 1) ** 2);
+               begin
+                  if L = 0.0 then
+                     Degenerate (K, I) := True;
+                     Any_Degenerate (K) := True;
+                  else
+                     Gradient (K, I, 0) := Gradient (K, I, 0) / L;
+                     Gradient (K, I, 1) := Gradient (K, I, 1) / L;
+                  end if;
+               end;
+            end loop;
+         end loop;
+         for I in reverse 1 .. B_Size - 1 loop
+            declare
+               K : constant Natural := Lattice (I);
+               J : Natural;
+            begin
+               Seed := Random (Seed);
+               J := Natural (Seed rem B_Size);
+               Lattice (I) := Lattice (J);
+               Lattice (J) := K;
+            end;
+         end loop;
+         for I in 0 .. B_Size + 1 loop
+            Lattice (B_Size + I) := Lattice (I);
+            for K in 0 .. 3 loop
+               Gradient (K, B_Size + I, 0) := Gradient (K, I, 0);
+               Gradient (K, B_Size + I, 1) := Gradient (K, I, 1);
+               Degenerate (K, B_Size + I) := Degenerate (K, I);
+            end loop;
+         end loop;
+      end Initialise;
+
+      type Stitch_Info is record
+         Width, Height, Wrap_X, Wrap_Y : Unsigned_64 := 0;
+      end record;
+
+      --  A coordinate as Rust's "as usize" has it: saturating, truncated.
+      function To_Size (T : Real) return Unsigned_64 is
+         High : Real;
+      begin
+         if T <= 0.0 then
+            return 0;
+         elsif T < 2.0 ** 30 then
+            return Unsigned_64 (Integer (Real'Truncation (T)));
+         elsif T >= 2.0 ** 64 then
+            return Unsigned_64'Last;
+         end if;
+         High := Real'Floor (T / 2.0 ** 32);
+         return Unsigned_64 (High) * 2 ** 32 + Unsigned_64 (Real'Truncation (T - High * 2.0 ** 32));
+      end To_Size;
+
+      function S_Curve (T : Real) return Real is (T * T * (3.0 - 2.0 * T));
+      function Lerp (T, A, B : Real) return Real is (A + T * (B - A));
+
+      function Noise2
+        (Channel : Natural; VX, VY : Real; Stitching : Boolean; SI : Stitch_Info; Bad : in out Boolean) return Real
+      is
+         TX  : constant Real := VX + Real (Perlin_N);
+         TY  : constant Real := VY + Real (Perlin_N);
+         --  Small coordinates in whole numbers, others as Rust's sizes.
+         Fast : constant Boolean := not Stitching and then TX > 0.0 and then TX < 2.0 ** 30 and then TY > 0.0
+           and then TY < 2.0 ** 30;
+         IX  : constant Integer := (if Fast then Integer (Real'Truncation (TX)) else 0);
+         IY  : constant Integer := (if Fast then Integer (Real'Truncation (TY)) else 0);
+         BX0 : Unsigned_64 := (if Fast then Unsigned_64 (IX) else To_Size (TX));
+         BX1 : Unsigned_64 := BX0 + 1;
+         BY0 : Unsigned_64 := (if Fast then Unsigned_64 (IY) else To_Size (TY));
+         BY1 : Unsigned_64 := BY0 + 1;
+         RX0 : constant Real := (if Fast then TX - Real (IX) else TX - Real'Truncation (TX));
+         RX1 : constant Real := RX0 - 1.0;
+         RY0 : constant Real := (if Fast then TY - Real (IY) else TY - Real'Truncation (TY));
+         RY1 : constant Real := RY0 - 1.0;
+      begin
+         if Stitching then
+            if BX0 >= SI.Wrap_X then
+               BX0 := BX0 - SI.Width;
+            end if;
+            if BX1 >= SI.Wrap_X then
+               BX1 := BX1 - SI.Width;
+            end if;
+            if BY0 >= SI.Wrap_Y then
+               BY0 := BY0 - SI.Height;
+            end if;
+            if BY1 >= SI.Wrap_Y then
+               BY1 := BY1 - SI.Height;
+            end if;
+         end if;
+         declare
+            I   : constant Natural := Lattice (Natural (BX0 and 255));
+            J   : constant Natural := Lattice (Natural (BX1 and 255));
+            B00 : constant Natural := Lattice (I + Natural (BY0 and 255));
+            B10 : constant Natural := Lattice (J + Natural (BY0 and 255));
+            B01 : constant Natural := Lattice (I + Natural (BY1 and 255));
+            B11 : constant Natural := Lattice (J + Natural (BY1 and 255));
+            SX  : constant Real := S_Curve (RX0);
+            SY  : constant Real := S_Curve (RY0);
+            U, V, A, BB : Real;
+         begin
+            if Any_Degenerate (Channel)
+              and then (Degenerate (Channel, B00) or else Degenerate (Channel, B10)
+                        or else Degenerate (Channel, B01) or else Degenerate (Channel, B11))
+            then
+               Bad := True;
+               return 0.0;
+            end if;
+            U := RX0 * Gradient (Channel, B00, 0) + RY0 * Gradient (Channel, B00, 1);
+            V := RX1 * Gradient (Channel, B10, 0) + RY0 * Gradient (Channel, B10, 1);
+            A := Lerp (SX, U, V);
+            U := RX0 * Gradient (Channel, B01, 0) + RY1 * Gradient (Channel, B01, 1);
+            V := RX1 * Gradient (Channel, B11, 0) + RY1 * Gradient (Channel, B11, 1);
+            BB := Lerp (SX, U, V);
+            return Lerp (SY, A, BB);
+         end;
+      end Noise2;
+
+      Tile_W : constant Real := Real (B.X1 - B.X0);
+      Tile_H : constant Real := Real (B.Y1 - B.Y0);
+
+      function Clamp_Big (V : Real) return Real is (Real'Max (-1.0E100, Real'Min (1.0E100, V)));
+
+      --  The frequencies, adjusted when stitching so the tile's borders
+      --  meet.
+      function Adjusted (F, Size : Real) return Real is
+         Low, High : Real;
+      begin
+         if not P.Stitch or else F = 0.0 or else Size <= 0.0 then
+            return F;
+         end if;
+         Low := Real'Floor (Size * F) / Size;
+         High := Real'Ceiling (Size * F) / Size;
+         if Low /= 0.0 and then F / Low < High / F then
+            return Low;
+         end if;
+         return High;
+      end Adjusted;
+
+      Freq_X : constant Real := Clamp_Big (Adjusted (Clamp_Big (P.Base_X), Tile_W));
+      Freq_Y : constant Real := Clamp_Big (Adjusted (Clamp_Big (P.Base_Y), Tile_H));
+      Octaves : constant Natural := Natural'Max (0, Integer'Min (P.Octaves, Max_Octaves));
+
+      function Turbulence_At (Channel : Natural; PX, PY, Tile_X, Tile_Y : Real; Bad : in out Boolean) return Real is
+         SI    : Stitch_Info;
+         Sum   : Real := 0.0;
+         VX    : Real := Clamp_Big (PX) * Freq_X;
+         VY    : Real := Clamp_Big (PY) * Freq_Y;
+         Ratio : Real := 1.0;
+      begin
+         if P.Stitch then
+            SI.Width := To_Size (Tile_W * Freq_X + 0.5);
+            SI.Height := To_Size (Tile_H * Freq_Y + 0.5);
+            SI.Wrap_X := To_Size (Tile_X * Freq_X) + Perlin_N + SI.Width;
+            SI.Wrap_Y := To_Size (Tile_Y * Freq_Y) + Perlin_N + SI.Height;
+         end if;
+         for Octave in 1 .. Octaves loop
+            --  Whole coordinates give nought from here on.
+            exit when (VX = 0.0 or else abs VX >= Whole) and then (VY = 0.0 or else abs VY >= Whole);
+            if P.Fractal then
+               Sum := Sum + Noise2 (Channel, VX, VY, P.Stitch, SI, Bad) / Ratio;
+            else
+               Sum := Sum + abs Noise2 (Channel, VX, VY, P.Stitch, SI, Bad) / Ratio;
+            end if;
+            exit when Bad;
+            VX := VX * 2.0;
+            VY := VY * 2.0;
+            Ratio := Ratio * 2.0;
+            if P.Stitch then
+               SI.Width := SI.Width * 2;
+               SI.Wrap_X := 2 * SI.Wrap_X - Perlin_N;
+               SI.Height := SI.Height * 2;
+               SI.Wrap_Y := 2 * SI.Wrap_Y - Perlin_N;
+            end if;
+         end loop;
+         return Sum;
+      end Turbulence_At;
+   begin
+      Initialise;
+      for Y in B.Y0 .. B.Y1 - 1 loop
+         for X in B.X0 .. B.X1 - 1 loop
+            declare
+               Q      : constant Point := Apply (Inverse, (Real (X), Real (Y)));
+               Values : array (0 .. 3) of Natural;
+               K      : constant Natural := 4 * (Y * Width + X);
+            begin
+               for C in 0 .. 3 loop
+                  declare
+                     Bad : Boolean := False;
+                     V   : Real := Turbulence_At (C, Q.X, Q.Y, Real (X - B.X0), Real (Y - B.Y0), Bad);
+                  begin
+                     V := (if P.Fractal then (V * 255.0 + 255.0) / 2.0 else V * 255.0);
+                     Values (C) := (if Bad then 0 else Natural (Real'Truncation (Real'Max (0.0, Real'Min (255.0, V))
+                                                                              + 0.5)));
+                  end;
+               end loop;
+               for C in 0 .. 2 loop
+                  Result.Data.Pixels (K + C) := Byte ((Values (C) * Values (3) + 127) / 255);
+               end loop;
+               Result.Data.Pixels (K + 3) := Byte (Values (3));
+            end;
+         end loop;
+      end loop;
+      return Result;
+   end Turbulence;
+
+   ---------------------------------------------------------------------------
+   --  feDisplacementMap
+   ---------------------------------------------------------------------------
+
+   --  A pixel channel read bilinearly at a place in pixel indices, as
+   --  pixman reads it: the fractions on sevenths of a bit, nought beyond the
+   --  surface.
+   function Bilinear (S : Surface; U, V : Real; C : Natural) return Real is
+      X0 : constant Integer := Integer (Real'Max (-2.0, Real'Min (1.0E8, Real'Floor (U))));
+      Y0 : constant Integer := Integer (Real'Max (-2.0, Real'Min (1.0E8, Real'Floor (V))));
+      FX : constant Real := Real'Floor ((U - Real (X0)) * 128.0) / 128.0;
+      FY : constant Real := Real'Floor ((V - Real (Y0)) * 128.0) / 128.0;
+
+      function At_Pixel (X, Y : Integer) return Real is
+        (if X < 0 or else Y < 0 or else X >= S.Width or else Y >= S.Height then 0.0
+         else Real (S.Data.Pixels (4 * (Y * S.Width + X) + C)));
+   begin
+      return (At_Pixel (X0, Y0) * (1.0 - FX) + At_Pixel (X0 + 1, Y0) * FX) * (1.0 - FY)
+        + (At_Pixel (X0, Y0 + 1) * (1.0 - FX) + At_Pixel (X0 + 1, Y0 + 1) * FX) * FY;
+   end Bilinear;
+
+   function Displace
+     (S, Map : Surface; Box : Pixel_Rect; Scale_X, Scale_Y : Real; X_Channel, Y_Channel : Natural) return Surface
+   is
+      Result : constant Surface := Blank (S.Width, S.Height, S.Kind);
+      B      : constant Pixel_Rect := Inside (Map, Inside (S, Box));
+   begin
+      for Y in B.Y0 .. B.Y1 - 1 loop
+         for X in B.X0 .. B.X1 - 1 loop
+            declare
+               K  : constant Natural := 4 * (Y * S.Width + X);
+               A  : constant Real := Real (Map.Data.Pixels (K + 3));
+               function Straight (C : Natural) return Real is
+                 (if C = 3 or else A = 0.0 then Real (Map.Data.Pixels (K + C))
+                  else Real'Min (255.0, Real'Truncation (Real (Float (Map.Data.Pixels (K + C)) / (Float (A) / 255.0))
+                                                         + 0.5)));
+               OX : constant Real :=
+                 Real'Max (-1.0E8, Real'Min (1.0E8, Scale_X * (Straight (X_Channel) / 255.0 - 0.5)));
+               OY : constant Real :=
+                 Real'Max (-1.0E8, Real'Min (1.0E8, Scale_Y * (Straight (Y_Channel) / 255.0 - 0.5)));
+            begin
+               for C in 0 .. 3 loop
+                  Result.Data.Pixels (K + C) := To_Byte (Bilinear (S, Real (X) + OX, Real (Y) + OY, C));
+               end loop;
+            end;
+         end loop;
+      end loop;
+      return Result;
+   end Displace;
+
+   ---------------------------------------------------------------------------
+   --  Lighting
+   ---------------------------------------------------------------------------
+
+   --  A surface drawn scaled by SX, SY onto one Width x Height, within a
+   --  box, as cairo paints it: bilinear where it grows or shrinks by less
+   --  than a quarter, an average over each pixel's footprint where it
+   --  shrinks more.
+   function Resample (S : Surface; Width, Height : Natural; Box : Pixel_Rect; SX, SY : Real) return Surface is
+      Result : constant Surface := Blank (Width, Height, S.Kind);
+      B      : constant Pixel_Rect := Inside (Result, Box);
+
+      --  The source pixels and their weights for destination pixel I.
+      procedure Weights (I : Integer; Scale : Real; First, Last : out Integer; W : out Real_Array)
+      is
+      begin
+         --  Cairo's good filter is bilinear down to three quarters.
+         if Scale >= 0.75 then
+            declare
+               U  : constant Real := (Real (I) + 0.5) / Scale - 0.5;
+               X0 : constant Integer := Integer (Real'Max (-2.0, Real'Min (1.0E8, Real'Floor (U))));
+            begin
+               First := X0;
+               Last := X0 + 1;
+               W (0) := 1.0 - (U - Real (X0));
+               W (1) := U - Real (X0);
+            end;
+         else
+            declare
+               L : constant Real := Real (I) / Scale;
+               R : constant Real := Real (I + 1) / Scale;
+               Sum : Real := 0.0;
+            begin
+               First := Integer (Real'Max (-2.0, Real'Min (1.0E8, Real'Floor (L))));
+               Last := Integer (Real'Max (-2.0, Real'Min (1.0E8, Real'Ceiling (R)))) - 1;
+               Last := Integer'Min (Last, First + W'Length - 1);
+               for K in First .. Last loop
+                  W (K - First) := Real'Max (0.0, Real'Min (R, Real (K + 1)) - Real'Max (L, Real (K)));
+                  Sum := Sum + W (K - First);
+               end loop;
+               if Sum > 0.0 then
+                  for K in First .. Last loop
+                     W (K - First) := W (K - First) / Sum;
+                  end loop;
+               end if;
+            end;
+         end if;
+      end Weights;
+
+      Span : constant Natural := Natural (Real'Min (64.0, Real'Ceiling (1.0 / Real'Min (1.0, Real'Min (SX, SY))))) + 2;
+   begin
+      for Y in B.Y0 .. B.Y1 - 1 loop
+         for X in B.X0 .. B.X1 - 1 loop
+            declare
+               WX, WY : Real_Array (0 .. Span - 1) := [others => 0.0];
+               X0, X1, Y0, Y1 : Integer;
+               Sum : array (0 .. 3) of Real := [others => 0.0];
+            begin
+               Weights (X, SX, X0, X1, WX);
+               Weights (Y, SY, Y0, Y1, WY);
+               for PY in Y0 .. Y1 loop
+                  if PY in 0 .. S.Height - 1 then
+                     for PX in X0 .. X1 loop
+                        if PX in 0 .. S.Width - 1 then
+                           for C in 0 .. 3 loop
+                              Sum (C) := Sum (C) + WX (PX - X0) * WY (PY - Y0)
+                                * Real (S.Data.Pixels (4 * (PY * S.Width + PX) + C));
+                           end loop;
+                        end if;
+                     end loop;
+                  end if;
+               end loop;
+               for C in 0 .. 3 loop
+                  Result.Data.Pixels (4 * (Y * Width + X) + C) := To_Byte (Sum (C));
+               end loop;
+            end;
+         end loop;
+      end loop;
+      return Result;
+   end Resample;
+
+   function Lighting (S : Surface; Box : Pixel_Rect; P : Lighting_Parameters; Ok : out Boolean) return Surface is
+      Original : constant Pixel_Rect := Inside (S, Box);
+      Input    : Surface := S;
+      B        : Pixel_Rect := Original;
+      OX, OY   : Real := 1.0;
+   begin
+      Ok := False;
+      if P.Has_Kernel_Unit then
+         OX := P.Unit_X;
+         OY := P.Unit_Y;
+         declare
+            SX : constant Real := 1.0 / OX;
+            SY : constant Real := 1.0 / OY;
+            New_W : constant Natural := Natural (Real'Min (1.0E5, Real'Ceiling (Real (S.Width) * SX)));
+            New_H : constant Natural := Natural (Real'Min (1.0E5, Real'Ceiling (Real (S.Height) * SY)));
+         begin
+            if Real (New_W) * Real (New_H) > Real (S.Width) * Real (S.Height) * 4.0 + 16.0 then
+               return Blank (S.Width, S.Height, S.Kind);
+            end if;
+            B := (Integer (Real'Floor (Real (Original.X0) * SX)), Integer (Real'Floor (Real (Original.Y0) * SY)),
+                  Integer (Real'Ceiling (Real (Original.X1) * SX)), Integer (Real'Ceiling (Real (Original.Y1) * SY)));
+            Input := Resample (S, New_W, New_H, B, SX, SY);
+            B := Inside (Input, B);
+         end;
+      end if;
+      if Is_Empty (B) then
+         return Blank (S.Width, S.Height, S.Kind);
+      end if;
+      declare
+         Result : constant Surface := Blank (Input.Width, Input.Height, Input.Kind);
+
+         function Height_At (X, Y : Integer) return Integer is
+           (Integer (Input.Data.Pixels (4 * (Y * Input.Width + X) + 3)));
+
+         --  The light's direction from a point of the surface, and its
+         --  colour there.
+         procedure Light_At (X, Y, Z : Real; LX, LY, LZ : out Real; R, G, B2 : out Real) is
+            L : Real;
+         begin
+            R := P.R;
+            G := P.G;
+            B2 := P.B;
+            if P.Source.Kind = Distant_Light then
+               declare
+                  Az : constant Real := P.Source.Azimuth * Ada.Numerics.Pi / 180.0;
+                  El : constant Real := P.Source.Elevation * Ada.Numerics.Pi / 180.0;
+               begin
+                  LX := Cos (Az) * Cos (El);
+                  LY := Sin (Az) * Cos (El);
+                  LZ := Sin (El);
+               end;
+               return;
+            end if;
+            LX := P.Source.X - X;
+            LY := P.Source.Y - Y;
+            LZ := P.Source.Z - Z;
+            L := Sqrt (LX * LX + LY * LY + LZ * LZ);
+            if L > 0.0 then
+               LX := LX / L;
+               LY := LY / L;
+               LZ := LZ / L;
+            end if;
+            if P.Source.Kind = Spot_Light then
+               declare
+                  Minus_L_Dot_S : constant Real := -(LX * P.Source.DX + LY * P.Source.DY + LZ * P.Source.DZ);
+                  Factor        : Real;
+
+                  function Compute (C : Real) return Real is
+                    (Real'Truncation (Real'Max (0.0, Real'Min (255.0, C * Factor)) + 0.5));
+               begin
+                  if Minus_L_Dot_S <= 0.0
+                    or else (P.Source.Has_Cone and then Minus_L_Dot_S < Cos (P.Source.Cone * Ada.Numerics.Pi / 180.0))
+                  then
+                     R := 0.0;
+                     G := 0.0;
+                     B2 := 0.0;
+                     return;
+                  end if;
+                  declare
+                     E : constant Real := P.Source.Spot_Exponent * Log (Minus_L_Dot_S);
+                  begin
+                     Factor := (if E > 700.0 then 1.0E300 elsif E < -700.0 then 0.0
+                                else Minus_L_Dot_S ** P.Source.Spot_Exponent);
+                  end;
+                  R := Compute (R);
+                  G := Compute (G);
+                  B2 := Compute (B2);
+               end;
+            end if;
+         end Light_At;
+      begin
+         for Y in B.Y0 .. B.Y1 - 1 loop
+            for X in B.X0 .. B.X1 - 1 loop
+               declare
+                  Left   : constant Integer := (if X > B.X0 then X - 1 else X);
+                  Right  : constant Integer := (if X < B.X1 - 1 then X + 1 else X);
+                  Top    : constant Integer := (if Y > B.Y0 then Y - 1 else Y);
+                  Bottom : constant Integer := (if Y < B.Y1 - 1 then Y + 1 else Y);
+                  NX, NY : Integer := 0;
+                  Row_Weights, Column_Weights : Natural := 0;
+                  Factor_X, Factor_Y : Real;
+                  Z : constant Real := Real (Height_At (X, Y)) / 255.0 * P.Surface_Scale;
+                  LX, LY, LZ, CR, CG, CB : Real;
+                  Factor : Real;
+                  Bad    : Boolean := False;
+                  K      : constant Natural := 4 * (Y * Input.Width + X);
+
+                  function Weight (D : Integer) return Natural is (if D = 0 then 2 else 1);
+
+                  function Compute (C : Real) return Natural is
+                    (if Bad then 0 else Natural (Real'Truncation (Real'Max (0.0, Real'Min (255.0, Factor * C)) + 0.5)));
+               begin
+                  for RY in Top .. Bottom loop
+                     NX := NX + Weight (RY - Y) * (Height_At (Right, RY) - Height_At (Left, RY));
+                     Row_Weights := Row_Weights + Weight (RY - Y);
+                  end loop;
+                  for CX in Left .. Right loop
+                     NY := NY + Weight (CX - X) * (Height_At (CX, Bottom) - Height_At (CX, Top));
+                     Column_Weights := Column_Weights + Weight (CX - X);
+                  end loop;
+                  Factor_X := (if Right = Left then 0.0 else 2.0 / Real (Row_Weights * (Right - Left)));
+                  Factor_Y := (if Bottom = Top then 0.0 else 2.0 / Real (Column_Weights * (Bottom - Top)));
+                  Light_At (Real (X) * OX, Real (Y) * OY, Z, LX, LY, LZ, CR, CG, CB);
+                  declare
+                     --  The surface normal, unnormalised.
+                     N_X : constant Real := -(Real (NX) * P.Surface_Scale / 255.0 * Factor_X);
+                     N_Y : constant Real := -(Real (NY) * P.Surface_Scale / 255.0 * Factor_Y);
+                     Flat : constant Boolean := NX = 0 and then NY = 0;
+                     N_Length : constant Real := Sqrt (N_X * N_X + N_Y * N_Y + 1.0);
+                  begin
+                     if not P.Specular then
+                        Factor := P.Constant_K
+                          * (if Flat then LZ else (N_X * LX + N_Y * LY + LZ) / N_Length);
+                     else
+                        declare
+                           HX : constant Real := LX;
+                           HY : constant Real := LY;
+                           HZ : constant Real := LZ + 1.0;
+                           H_Length : constant Real := Sqrt (HX * HX + HY * HY + HZ * HZ);
+                           N_Dot_H  : Real;
+                        begin
+                           if H_Length = 0.0 then
+                              Factor := 0.0;
+                           else
+                              N_Dot_H := (if Flat then HZ / H_Length
+                                          else (N_X * HX + N_Y * HY + HZ) / N_Length / H_Length);
+                              if abs (P.Exponent - 1.0) <= 1.0E-12 then
+                                 Factor := P.Constant_K * N_Dot_H;
+                              elsif N_Dot_H > 0.0 then
+                                 Factor := P.Constant_K * N_Dot_H ** P.Exponent;
+                              elsif N_Dot_H = 0.0 then
+                                 Factor := 0.0;
+                              elsif P.Exponent = Real'Floor (P.Exponent) then
+                                 Factor := P.Constant_K * N_Dot_H ** Integer (P.Exponent);
+                              else
+                                 --  Not a number, as Rust's powf has it.
+                                 Bad := True;
+                                 Factor := 0.0;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end;
+                  declare
+                     R  : constant Natural := Compute (CR);
+                     G  : constant Natural := Compute (CG);
+                     BL : constant Natural := Compute (CB);
+                  begin
+                     Result.Data.Pixels (K) := Byte (R);
+                     Result.Data.Pixels (K + 1) := Byte (G);
+                     Result.Data.Pixels (K + 2) := Byte (BL);
+                     Result.Data.Pixels (K + 3) :=
+                       Byte (if P.Specular then Natural'Max (R, Natural'Max (G, BL)) else 255);
+                  end;
+               end;
+            end loop;
+         end loop;
+         Ok := True;
+         if P.Has_Kernel_Unit then
+            return Resample (Result, S.Width, S.Height, Original, OX, OY);
+         end if;
+         return Result;
+      end;
+   end Lighting;
 
 end Imagelib.Codecs.SVG.Surfaces;

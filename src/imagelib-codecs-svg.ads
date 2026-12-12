@@ -19,10 +19,12 @@
 --  linearRGB or sRGB: feGaussianBlur, feOffset, feFlood, feComposite (with
 --  arithmetic), feMerge, feBlend (every mode), feColorMatrix,
 --  feComponentTransfer, feMorphology, feConvolveMatrix, feTile, feImage (an
---  element of the document or a data: URI) and feDropShadow, with filter
---  and primitive regions and units and result chaining. feTurbulence,
---  feDisplacementMap and the lighting primitives are left out of the chain
---  as a failed primitive is; BackgroundImage reads as transparent.
+--  element of the document or a data: URI), feDropShadow, feTurbulence (the
+--  specification's Perlin noise), feDisplacementMap, and feDiffuseLighting
+--  and feSpecularLighting (distant, point and spot lights, surfaceScale,
+--  kernelUnitLength), with filter and primitive regions and units and result
+--  chaining. BackgroundImage and BackgroundAlpha show what lies under the
+--  element, as librsvg's snapshot of its layers does.
 --
 --  Text: text, tspan and a, with x, y, dx, dy and rotate lists (as the
 --  specification has them; librsvg takes only a list's first value and

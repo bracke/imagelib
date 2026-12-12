@@ -237,6 +237,95 @@ private package Imagelib.Codecs.SVG.Surfaces is
       Edges              : Edge_Mode;
       Preserve_Alpha     : Boolean) return Surface;
 
+   --  feTurbulence's parameters, as the filter element gives them.
+   type Turbulence_Parameters is record
+      Base_X, Base_Y : Real := 0.0;
+      Octaves        : Integer := 1;
+      Seed           : Integer := 0;
+      Fractal        : Boolean := False;
+      Stitch         : Boolean := False;
+   end record;
+
+   --  feTurbulence: the specification's Perlin noise, as librsvg computes
+   --  it -- each pixel's top left corner mapped to the primitive's user
+   --  space, one noise per channel, straight colour then premultiplied.
+   --  Octaves beyond those that can change a byte are not computed.
+   --
+   --  @param Width The canvas width.
+   --  @param Height The canvas height.
+   --  @param Kind The colour space the result is tagged with.
+   --  @param Box The subregion.
+   --  @param Inverse Device space to the primitive's user space.
+   --  @param P The parameters.
+   --  @return The noise.
+   function Turbulence
+     (Width, Height : Natural; Kind : Space; Box : Pixel_Rect; Inverse : Matrix; P : Turbulence_Parameters)
+      return Surface;
+
+   --  The most octaves of noise computed: together the later ones add less
+   --  than a ten-thousandth of a level, which changes a byte only where a
+   --  value falls that close to a rounding boundary.
+   Max_Octaves : constant := 24;
+
+   --  feDisplacementMap: each pixel of the box the input read at its place
+   --  plus the displacement of the map's channels (straight colour, as
+   --  librsvg unpremultiplies it), bilinearly as pixman reads it.
+   --
+   --  @param S The input displaced.
+   --  @param Map The displacement map.
+   --  @param Box The subregion.
+   --  @param Scale_X The scale along x, device pixels.
+   --  @param Scale_Y The scale along y.
+   --  @param X_Channel The map's channel for x (0 .. 3: R, G, B, A).
+   --  @param Y_Channel The map's channel for y.
+   --  @return The result.
+   function Displace
+     (S, Map : Surface; Box : Pixel_Rect; Scale_X, Scale_Y : Real; X_Channel, Y_Channel : Natural) return Surface;
+
+   type Light_Kind is (Distant_Light, Point_Light, Spot_Light);
+
+   --  A light source, in device space: a distant light's azimuth and
+   --  elevation (degrees), a point or spot light's place and a spot light's
+   --  direction (normalised), exponent and cone.
+   type Light is record
+      Kind                : Light_Kind := Distant_Light;
+      Azimuth, Elevation  : Real := 0.0;
+      X, Y, Z             : Real := 0.0;
+      DX, DY, DZ          : Real := 0.0;
+      Spot_Exponent       : Real := 1.0;
+      Has_Cone            : Boolean := False;
+      Cone                : Real := 0.0;
+   end record;
+
+   --  The lighting primitives' parameters.
+   type Lighting_Parameters is record
+      Specular          : Boolean := False;
+      Surface_Scale     : Real := 1.0;
+      Constant_K        : Real := 1.0;
+      Exponent          : Real := 1.0;
+      --  The lighting colour, 0 .. 255 a channel.
+      R, G, B           : Real := 255.0;
+      Source            : Light;
+      --  kernelUnitLength in device pixels, when given.
+      Has_Kernel_Unit   : Boolean := False;
+      Unit_X, Unit_Y    : Real := 1.0;
+   end record;
+
+   --  feDiffuseLighting and feSpecularLighting: the input's alpha as a
+   --  height map, its normals by the specification's Sobel kernels (those
+   --  for edges and corners at the box's), lit as librsvg lights it, each
+   --  pixel's top left corner the point lit; written as librsvg writes it,
+   --  the colour unpremultiplied into a premultiplied surface. With
+   --  kernelUnitLength the input is scaled to that grid and the result back.
+   --  Ok is False when the box holds no pixel.
+   --
+   --  @param S The input.
+   --  @param Box The subregion.
+   --  @param P The parameters.
+   --  @param Ok False when nothing could be lit.
+   --  @return The result.
+   function Lighting (S : Surface; Box : Pixel_Rect; P : Lighting_Parameters; Ok : out Boolean) return Surface;
+
    --  A surface cut to a rectangle, anti-aliased at its edges.
    --
    --  @param S The surface.

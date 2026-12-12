@@ -217,7 +217,13 @@ package body Imagelib_Suite.SVG is
       new String'("filter-offset.svg"), new String'("filter-composite.svg"), new String'("filter-blend.svg"),
       new String'("filter-merge.svg"), new String'("filter-transfer.svg"), new String'("filter-morphology.svg"),
       new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg"),
-      new String'("pattern.svg"), new String'("markers.svg")];
+      new String'("pattern.svg"), new String'("markers.svg"), new String'("filter-turbulence.svg"),
+      new String'("filter-displacement.svg"), new String'("filter-diffuse.svg"), new String'("filter-background.svg")];
+
+   --  Compared premultiplied only: specular lighting writes its colour
+   --  straight into a premultiplied surface, as librsvg does, so its faint
+   --  pixels' straight colours mean nothing.
+   Premultiplied_Features : constant Name_List := [new String'("filter-specular.svg")];
 
    procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
@@ -254,6 +260,9 @@ package body Imagelib_Suite.SVG is
          S.Assert_Decodes_As
            ("svg/" & Fixture.all, "svg/" & Fixture.all & ".48.rgba", Max_Allowed => 255, Mean_Allowed => 2.0,
             Max_Side => 48);
+      end loop;
+      for Fixture of Premultiplied_Features loop
+         Check ("svg/" & Fixture.all, 48, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
       end loop;
       --  An image element's embedded JPEG: two JPEG decoders' IDCTs and
       --  chroma upsampling differ by a few levels (as in the JPEG tests),
@@ -355,6 +364,8 @@ package body Imagelib_Suite.SVG is
          Huge    : Unbounded_String;
          Tiles   : Unbounded_String;
          Words   : Unbounded_String;
+         Noise   : Unbounded_String;
+         Noise_Count : Natural := 1;
          type Documents is array (Positive range <>) of Unbounded_String;
       begin
          for I in 1 .. 400 loop
@@ -397,7 +408,26 @@ package body Imagelib_Suite.SVG is
             & "<feGaussianBlur stdDeviation='1e9'/><feMorphology radius='1e9'/>"
             & "<feConvolveMatrix order='20' kernelMatrix='" & To_String (Kernel) & "'/>"
             & "<feOffset dx='1e30' dy='-1e30'/></filter><rect width='30' height='30' filter='url(#f)'/></svg>");
-         for Document of Documents'[Huge, Blurs, Results, Tiles, Words] loop
+         --  Noise of a billion octaves at frequencies from the tiny to the
+         --  huge, displaced and lit by huge amounts, and lights everywhere.
+         Append (Noise, Head);
+         for Frequency of Name_List'[new String'("1e-300"), new String'("1e300"), new String'("0.05 1e300"),
+                                     new String'("1e9")]
+         loop
+            Append (Noise, "<filter id='n" & Image (Noise_Count) & "' x='-1' y='-1' width='3' height='3'>"
+                    & "<feTurbulence numOctaves='1000000000' seed='-2147483648' stitchTiles='stitch' baseFrequency='"
+                    & Frequency.all & "' result='t'/>"
+                    & "<feDisplacementMap in='SourceGraphic' in2='t' scale='1e300'/>"
+                    & "<feSpecularLighting surfaceScale='1e300' specularExponent='128' kernelUnitLength='1e-30 1e30'>"
+                    & "<feSpotLight x='1e300' y='-1e300' z='1e300' pointsAtX='1e300' specularExponent='-1e300' "
+                    & "limitingConeAngle='1e300'/></feSpecularLighting>"
+                    & "<feDiffuseLighting in='t' surfaceScale='-1e300' diffuseConstant='1e300' "
+                    & "kernelUnitLength='0.001'><fePointLight z='-1e300'/></feDiffuseLighting></filter>"
+                    & "<rect width='30' height='30' filter='url(#n" & Image (Noise_Count) & ")'/>");
+            Noise_Count := Noise_Count + 1;
+         end loop;
+         Append (Noise, "</svg>");
+         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise] loop
             declare
                Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
                Img    : Imagelib.Image;

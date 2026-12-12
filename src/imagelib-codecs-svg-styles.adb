@@ -63,7 +63,9 @@ package body Imagelib.Codecs.SVG.Styles is
         Stop_Opacity => 1.0,
         Overflow     => Overflow_Initial,
         Flood_Color  => (Kind => Solid, Value => Black, others => <>),
-        Flood_Opacity => 1.0);
+        Flood_Opacity => 1.0,
+        Lighting_Color => (Kind => Solid, Value => (1.0, 1.0, 1.0, 1.0), others => <>),
+        Unicode_Bidi  => Bidi_Normal);
 
    function Hex_Digit (C : Character) return Integer is
      (case C is
@@ -639,6 +641,41 @@ package body Imagelib.Codecs.SVG.Styles is
                S.Flood_Color := (Kind => Solid, Value => C, others => <>);
             end if;
          end if;
+      elsif Name = "lighting-color" then
+         if Inherit then
+            S.Lighting_Color := Parent.Lighting_Color;
+         elsif Lower = "currentcolor" then
+            S.Lighting_Color := (Kind => Current_Color, others => <>);
+         else
+            Parse_Color (V, C, Ok);
+            if Ok then
+               S.Lighting_Color := (Kind => Solid, Value => C, others => <>);
+            end if;
+         end if;
+      elsif Name = "direction" then
+         if Inherit then
+            S.Direction := Parent.Direction;
+         elsif Lower = "ltr" then
+            S.Direction := Left_To_Right;
+         elsif Lower = "rtl" then
+            S.Direction := Right_To_Left;
+         end if;
+      elsif Name = "unicode-bidi" then
+         if Inherit then
+            S.Unicode_Bidi := Parent.Unicode_Bidi;
+         elsif Lower = "normal" then
+            S.Unicode_Bidi := Bidi_Normal;
+         elsif Lower = "embed" then
+            S.Unicode_Bidi := Bidi_Embed;
+         elsif Lower = "isolate" then
+            S.Unicode_Bidi := Bidi_Isolate;
+         elsif Lower = "bidi-override" then
+            S.Unicode_Bidi := Bidi_Override;
+         elsif Lower = "isolate-override" then
+            S.Unicode_Bidi := Bidi_Isolate_Override;
+         elsif Lower = "plaintext" then
+            S.Unicode_Bidi := Bidi_Plaintext;
+         end if;
       elsif Name = "flood-opacity" then
          if Inherit then
             S.Flood_Opacity := Parent.Flood_Opacity;
@@ -798,6 +835,7 @@ package body Imagelib.Codecs.SVG.Styles is
       or else Name = "color-interpolation-filters" or else Name = "marker-start" or else Name = "marker-mid"
       or else Name = "marker-end" or else Name = "font-family" or else Name = "font-weight"
       or else Name = "font-style" or else Name = "text-anchor" or else Name = "letter-spacing"
-      or else Name = "word-spacing");
+      or else Name = "word-spacing" or else Name = "lighting-color" or else Name = "direction"
+      or else Name = "unicode-bidi");
 
 end Imagelib.Codecs.SVG.Styles;

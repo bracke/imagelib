@@ -54,6 +54,13 @@ private package Imagelib.Codecs.SVG.Styles is
 
    type Anchor is (Anchor_Start, Anchor_Middle, Anchor_End);
 
+   --  The direction property: the base direction of text.
+   type Text_Direction is (Left_To_Right, Right_To_Left);
+
+   --  The unicode-bidi property: how an element's text takes part in the
+   --  bidirectional algorithm.
+   type Bidi_Mode is (Bidi_Normal, Bidi_Embed, Bidi_Isolate, Bidi_Override, Bidi_Isolate_Override, Bidi_Plaintext);
+
    --  The computed values of the properties drawn with.
    type Style is record
       --  Inherited.
@@ -81,6 +88,7 @@ private package Imagelib.Codecs.SVG.Styles is
       Text_Anchor       : Anchor := Anchor_Start;
       Letter_Spacing    : Length;
       Word_Spacing      : Length;
+      Direction         : Text_Direction := Left_To_Right;
       Filter_Space      : Interpolation := Interpolation_Linear;
       Marker_Start      : Unbounded_String;
       Marker_Mid        : Unbounded_String;
@@ -96,6 +104,8 @@ private package Imagelib.Codecs.SVG.Styles is
       Overflow          : Overflow_Kind := Overflow_Initial;
       Flood_Color       : Paint := (Kind => Solid, Value => Black, others => <>);
       Flood_Opacity     : Real := 1.0;
+      Lighting_Color    : Paint := (Kind => Solid, Value => (1.0, 1.0, 1.0, 1.0), others => <>);
+      Unicode_Bidi      : Bidi_Mode := Bidi_Normal;
    end record;
 
    --  The style an element starts from: its parent's inherited properties,

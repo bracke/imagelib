@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feTurbulence: turbulence and fractal noise, a seed truncated as librsvg
+       truncates it, stitched tiles, in linearRGB and sRGB -->
+  <filter id="turbulence" x="0" y="0" width="1" height="1">
+    <feTurbulence baseFrequency="0.09 0.05" numOctaves="3" seed="4.8"/>
+  </filter>
+  <filter id="fractal" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.13" numOctaves="2" seed="-7" stitchTiles="stitch"/>
+  </filter>
+  <rect width="48" height="22" filter="url(#turbulence)"/>
+  <rect x="3" y="25" width="42" height="21" filter="url(#fractal)"/>
+</svg>

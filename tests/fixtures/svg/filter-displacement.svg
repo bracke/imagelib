@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feDisplacementMap: noise and a flood as maps, linearRGB and sRGB -->
+  <linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="0.5" stop-color="#0a0"/><stop offset="1" stop-color="#22f"/></linearGradient>
+  <filter id="noise" x="0" y="0" width="1" height="1">
+    <feTurbulence baseFrequency="0.08" result="t"/>
+    <feDisplacementMap in="SourceGraphic" in2="t" scale="9" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="flood" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+    <feFlood flood-color="rgb(200,100,0)" flood-opacity="0.6" result="m"/>
+    <feDisplacementMap in="SourceGraphic" in2="m" scale="7" xChannelSelector="B" yChannelSelector="A"/>
+  </filter>
+  <g filter="url(#noise)">
+    <rect width="48" height="24" fill="url(#g)"/>
+    <circle cx="24" cy="12" r="7" fill="#fff"/>
+  </g>
+  <g filter="url(#flood)">
+    <rect y="24" width="48" height="24" fill="url(#g)"/>
+    <circle cx="24" cy="36" r="7" fill="#fff"/>
+  </g>
+</svg>

@@ -34,6 +34,9 @@ package body Imagelib.Codecs.SVG.Filters is
    --  Filtering gives up: over budget, or a transform that cannot be undone.
    Abandon : exception;
 
+   --  The filter is refused, and the element drawn as if it had none.
+   Unfiltered : exception;
+
    function Trim (Text : String) return String renames Styles.Trim;
 
    procedure Apply
@@ -51,7 +54,8 @@ package body Imagelib.Codecs.SVG.Filters is
       Lookup       : not null access function (Id : String) return XML.Node_Id;
       Draw_Element : not null access procedure
         (N : XML.Node_Id; Parent : XML.Node_Id; M : Matrix; Into : Raster.Float_Array_Access);
-      Paint_Layer  : not null access procedure (Fill : Boolean; Into : Raster.Float_Array_Access))
+      Paint_Layer  : not null access procedure (Fill : Boolean; Into : Raster.Float_Array_Access);
+      Backdrop     : not null access procedure (Into : Raster.Float_Array_Access))
    is
       Pixels : constant Natural := Width * Height;
 
@@ -190,6 +194,26 @@ package body Imagelib.Codecs.SVG.Filters is
          return From_Layer (Into.Data.all, Width, Height);
       end Fill_Paint;
 
+      Background      : Surface;
+      Background_Made : Boolean := False;
+
+      --  BackgroundImage: what lies under the element, made when first asked.
+      function Background_Image return Surface is
+      begin
+         if not Background_Made then
+            declare
+               Into : Raster.Buffer;
+            begin
+               Spend;
+               Raster.Allocate (Into, 4 * Pixels);
+               Backdrop (Into.Data);
+               Background := From_Layer (Into.Data.all, Width, Height);
+               Background_Made := True;
+            end;
+         end if;
+         return Background;
+      end Background_Image;
+
       function Get_Input (I : Input; Space : Styles.Interpolation; Named : String := "") return Resolved is
          R : Resolved;
       begin
@@ -204,8 +228,10 @@ package body Imagelib.Codecs.SVG.Filters is
                R := ((Source, Region_Box), True);
             when In_Source_Alpha =>
                R := ((Extract_Alpha (Source, Region_Box), Region_Box), True);
-            when In_Background_Image | In_Background_Alpha =>
-               R := ((Blank (Width, Height, Alpha_Only), Region_Box), True);
+            when In_Background_Image =>
+               R := ((Background_Image, Region_Box), True);
+            when In_Background_Alpha =>
+               R := ((Extract_Alpha (Background_Image, Region_Box), Region_Box), True);
             when In_Fill_Paint | In_Stroke_Paint =>
                R := ((Fill_Paint (I.Kind = In_Fill_Paint), Region_Box), True);
             when In_Named =>
@@ -335,6 +361,10 @@ package body Imagelib.Codecs.SVG.Filters is
          Read_Number (T, Pos, V, Ok);
          return (if Ok and then Pos > T'Last then V else Default);
       end Number;
+
+      --  A number kept far from overflow when squared or multiplied.
+      function Bounded (N : Node_Id; Attribute : String; Default : Real) return Real is
+        (Real'Max (-1.0E100, Real'Min (1.0E100, Number (N, Attribute, Default))));
 
       --  A distance in primitive units, in device pixels along each axis.
       procedure Distance (DX, DY : Real; X, Y : out Real) is
@@ -836,6 +866,177 @@ package body Imagelib.Codecs.SVG.Filters is
          A := C.A * S.Flood_Opacity;
       end Flood_Of;
 
+      procedure Turbulence_Primitive (N : Node_Id) is
+         Builder : constant Bounds_Builder := (others => <>);
+         Sub     : constant Pixel_Rect := Outward (Compute (Builder, N));
+         P       : Turbulence_Parameters;
+         FX, FY  : Real := 0.0;
+         Octaves : constant Real := Number (N, "numOctaves", 1.0);
+         Seed    : constant Real := Number (N, "seed", 0.0);
+         Kind    : constant String := Trim (Get (N, "type"));
+      begin
+         Number_Pair (N, "baseFrequency", FX, FY);
+         if FX >= 0.0 and then FY >= 0.0 then
+            P.Base_X := FX;
+            P.Base_Y := FY;
+         end if;
+         if Octaves = Real'Floor (Octaves) then
+            P.Octaves := Integer (Real'Max (-1.0E9, Real'Min (1.0E9, Octaves)));
+         end if;
+         P.Seed := Integer (Real'Truncation (Real'Max (-2.0 ** 31, Real'Min (2.0 ** 31 - 1.0, Seed))));
+         P.Fractal := Kind = "fractalNoise";
+         P.Stitch := Trim (Get (N, "stitchTiles")) = "stitch";
+         --  An octave of four channels costs some nine blur passes' worth.
+         Spend (9 * Natural'Max (1, Integer'Min (P.Octaves, Max_Octaves)));
+         Store (N, (Turbulence (Width, Height,
+                                (if Space_Of (N) = Styles.Interpolation_Linear then Linear_RGB else SRGB),
+                                Sub, PInverse, P), Sub));
+      end Turbulence_Primitive;
+
+      function Channel_Of (N : Node_Id; Attribute : String) return Natural is
+         T : constant String := Trim (Get (N, Attribute));
+      begin
+         return (if T = "R" then 0 elsif T = "G" then 1 elsif T = "B" then 2 else 3);
+      end Channel_Of;
+
+      procedure Displacement_Primitive (N : Node_Id) is
+         In1 : constant Resolved := Fetch (N, "in", Styles.Interpolation_Auto);
+         In2 : constant Resolved := Fetch (N, "in2", Space_Of (N));
+         B   : Bounds_Builder;
+         SX, SY : Real;
+         Scale : constant Real := Number (N, "scale", 0.0);
+      begin
+         Add (B, In1);
+         Add (B, In2);
+         Distance (Scale, Scale, SX, SY);
+         Spend (4);
+         declare
+            Sub : constant Pixel_Rect := Outward (Compute (B, N));
+         begin
+            Store (N, (Displace (In1.O.S, In2.O.S, Sub, SX, SY, Channel_Of (N, "xChannelSelector"),
+                                 Channel_Of (N, "yChannelSelector")), Sub));
+         end;
+      end Displacement_Primitive;
+
+      procedure Lighting_Primitive (N : Node_Id; Specular : Boolean) is
+         P      : Lighting_Parameters;
+         Source : Node_Id := XML.No_Node;
+         Count  : Natural := 0;
+         C      : Node_Id := XML.First_Child (Doc, N);
+         Ok     : Boolean;
+
+         --  A distance along z, as librsvg scales it.
+         function Depth (D : Real) return Real is (D * Sqrt (PAffine.A ** 2 + PAffine.D ** 2) / Sqrt (2.0));
+      begin
+         while C /= XML.No_Node loop
+            if Is_SVG (C, "feDistantLight") or else Is_SVG (C, "fePointLight") or else Is_SVG (C, "feSpotLight") then
+               Source := C;
+               Count := Count + 1;
+            end if;
+            C := XML.Next_Sibling (Doc, C);
+         end loop;
+         if Count /= 1 then
+            --  librsvg refuses a filter with a lighting primitive without
+            --  exactly one light, and draws the element unfiltered.
+            raise Unfiltered;
+         end if;
+         P.Specular := Specular;
+         P.Surface_Scale := Bounded (N, "surfaceScale", 1.0);
+         P.Constant_K := Bounded (N, (if Specular then "specularConstant" else "diffuseConstant"), 1.0);
+         if P.Constant_K < 0.0 then
+            P.Constant_K := 1.0;
+         end if;
+         if Specular then
+            P.Exponent := Bounded (N, "specularExponent", 1.0);
+            if P.Exponent < 1.0 or else P.Exponent > 128.0 then
+               --  As librsvg: the filter in error, the element not drawn.
+               raise Abandon;
+            end if;
+         end if;
+         declare
+            KX, KY : Real := 0.0;
+            DX, DY : Real;
+         begin
+            Number_Pair (N, "kernelUnitLength", KX, KY);
+            if KX > 0.0 and then KY > 0.0 then
+               Distance (KX, KY, DX, DY);
+               if abs DX > 1.0E-3 and then abs DY > 1.0E-3 and then abs DX < 1.0E4 and then abs DY < 1.0E4 then
+                  P.Has_Kernel_Unit := True;
+                  P.Unit_X := abs DX;
+                  P.Unit_Y := abs DY;
+               end if;
+            end if;
+         end;
+         declare
+            S  : constant Styles.Style := Style_Of (N);
+            LC : constant Styles.Color :=
+              (if S.Lighting_Color.Kind = Styles.Current_Color then S.Current else S.Lighting_Color.Value);
+         begin
+            P.R := Real'Rounding (LC.R * 255.0);
+            P.G := Real'Rounding (LC.G * 255.0);
+            P.B := Real'Rounding (LC.B * 255.0);
+         end;
+         if Is_SVG (Source, "feDistantLight") then
+            P.Source := (Kind => Distant_Light, Azimuth => Bounded (Source, "azimuth", 0.0),
+                         Elevation => Bounded (Source, "elevation", 0.0), others => <>);
+         else
+            declare
+               Origin : constant Point := Apply (PAffine, (Bounded (Source, "x", 0.0), Bounded (Source, "y", 0.0)));
+            begin
+               P.Source := (Kind => Point_Light, X => Origin.X, Y => Origin.Y, Z => Depth (Bounded (Source, "z", 0.0)),
+                            others => <>);
+            end;
+            if Is_SVG (Source, "feSpotLight") then
+               declare
+                  At_Point : constant Point :=
+                    Apply (PAffine, (Bounded (Source, "pointsAtX", 0.0), Bounded (Source, "pointsAtY", 0.0)));
+                  DX : constant Real := At_Point.X - P.Source.X;
+                  DY : constant Real := At_Point.Y - P.Source.Y;
+                  DZ : constant Real := Depth (Bounded (Source, "pointsAtZ", 0.0)) - P.Source.Z;
+                  L  : constant Real := Sqrt (DX * DX + DY * DY + DZ * DZ);
+               begin
+                  P.Source.Kind := Spot_Light;
+                  if L > 0.0 then
+                     P.Source.DX := DX / L;
+                     P.Source.DY := DY / L;
+                     P.Source.DZ := DZ / L;
+                  end if;
+                  P.Source.Spot_Exponent := Bounded (Source, "specularExponent", 1.0);
+                  if Has (Source, "limitingConeAngle") then
+                     P.Source.Has_Cone := True;
+                     P.Source.Cone := Bounded (Source, "limitingConeAngle", 0.0);
+                  end if;
+               end;
+            end if;
+         end if;
+         declare
+            In1 : constant Resolved := Fetch (N, "in", Space_Of (N));
+            B   : Bounds_Builder;
+         begin
+            Add (B, In1);
+            declare
+               Sub    : constant Pixel_Rect := Outward (Compute (B, N));
+               Input  : Surface := In1.O.S;
+               Result : Surface;
+            begin
+               --  librsvg converts an alpha-only input as any other, and the
+               --  light's colours come out in the space it is then tagged.
+               if Kind_Of (Input) = Alpha_Only then
+                  case Space_Of (N) is
+                     when Styles.Interpolation_Auto => null;
+                     when Styles.Interpolation_Linear => Input := Retag (Input, Linear_RGB);
+                     when Styles.Interpolation_SRGB => Input := Retag (Input, SRGB);
+                  end case;
+               end if;
+               Spend (9);
+               Result := Lighting (Input, Sub, P, Ok);
+               if Ok then
+                  Store (N, (Result, Sub));
+               end if;
+            end;
+         end;
+      end Lighting_Primitive;
+
       procedure Run (N : Node_Id) is
          Kind : constant String := Name (N);
       begin
@@ -896,6 +1097,14 @@ package body Imagelib.Codecs.SVG.Filters is
             Tile_Primitive (N);
          elsif Kind = "feImage" then
             Image_Primitive (N);
+         elsif Kind = "feTurbulence" then
+            Turbulence_Primitive (N);
+         elsif Kind = "feDisplacementMap" then
+            Displacement_Primitive (N);
+         elsif Kind = "feDiffuseLighting" then
+            Lighting_Primitive (N, Specular => False);
+         elsif Kind = "feSpecularLighting" then
+            Lighting_Primitive (N, Specular => True);
          elsif Kind = "feDropShadow" then
             --  As librsvg resolves it: a blur of SourceAlpha, offset, the
             --  flood colour in it, merged under SourceGraphic.
@@ -920,7 +1129,6 @@ package body Imagelib.Codecs.SVG.Filters is
                Merge (XML.No_Node, XML.No_Node, True);
             end;
          end if;
-         --  The primitives librsvg draws and this does not are skipped.
       end Run;
 
       function Is_Primitive (N : Node_Id) return Boolean is
@@ -993,6 +1201,8 @@ package body Imagelib.Codecs.SVG.Filters is
    exception
       when Abandon =>
          Layer := [others => 0.0];
+      when Unfiltered =>
+         null;
    end Apply;
 
 end Imagelib.Codecs.SVG.Filters;

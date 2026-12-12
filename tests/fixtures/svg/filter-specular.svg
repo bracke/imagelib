@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feSpecularLighting: a point light lighting a button, a spot light at an
+       exponent, a distant light at a kernelUnitLength -->
+  <filter id="point">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="2" result="b"/>
+    <feSpecularLighting in="b" surfaceScale="4" specularConstant="1.2" specularExponent="12" lighting-color="#ffe">
+      <fePointLight x="6" y="5" z="20"/>
+    </feSpecularLighting>
+    <feComposite in2="SourceAlpha" operator="in" result="s"/>
+    <feComposite in="SourceGraphic" in2="s" operator="arithmetic" k2="1" k3="1"/>
+  </filter>
+  <filter id="spot">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="1" result="b"/>
+    <feSpecularLighting in="b" surfaceScale="3" specularExponent="20">
+      <feSpotLight x="26" y="26" z="20" pointsAtX="38" pointsAtY="38" specularExponent="2" limitingConeAngle="35"/>
+    </feSpecularLighting>
+    <feComposite in2="SourceAlpha" operator="in" result="s"/>
+    <feComposite in="SourceGraphic" in2="s" operator="arithmetic" k2="1" k3="1"/>
+  </filter>
+  <filter id="coarse" primitiveUnits="objectBoundingBox">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="0.05" result="b"/>
+    <feSpecularLighting in="b" surfaceScale="6" specularExponent="4" kernelUnitLength="0.08" lighting-color="#cf9">
+      <feDistantLight azimuth="225" elevation="35"/>
+    </feSpecularLighting>
+  </filter>
+  <circle cx="14" cy="14" r="11" fill="#36a" filter="url(#point)"/>
+  <rect x="26" y="26" width="20" height="20" rx="5" fill="#a33" filter="url(#spot)"/>
+  <circle cx="37" cy="11" r="8" fill="#000" filter="url(#coarse)"/>
+  <circle cx="11" cy="37" r="8" fill="#000" filter="url(#coarse)"/>
+</svg>

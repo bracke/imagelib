@@ -3,6 +3,7 @@ with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
 with Ada.Environment_Variables;
 with Ada.Numerics.Long_Elementary_Functions;
+with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
 
@@ -409,7 +410,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       Visits     : Natural := Max_Visits;
       Segments   : Natural := Max_Segments;
       Use_Depth  : Natural := 0;
-      --  Filters and pattern tiles both spend from this.
+      --  Filters, pattern tiles and clipped markers spend from this.
       Filter_Work : Natural := Filters.Max_Work;
       Pattern_Depth : Natural := 0;
       VP_W, VP_H : Real := 100.0;
@@ -1815,6 +1816,359 @@ package body Imagelib.Codecs.SVG.Drawing is
          return True;
       end Passes;
 
+      ------------------------------------------------------------------------
+      --  Markers
+      ------------------------------------------------------------------------
+
+      --  A marker's orientation: auto, auto-start-reverse or an angle.
+      type Orientation is (Orient_Angle, Orient_Auto, Orient_Auto_Reverse);
+
+      --  Draw one marker at (X, Y) of a shape in user space CTM, turned to
+      --  Angle (radians) when it orients itself, scaled by Stroke_Width.
+      procedure Draw_Marker
+        (Marker       : Node_Id;
+         CTM          : Matrix;
+         X, Y, Angle  : Real;
+         Start        : Boolean;
+         Stroke_Width : Real)
+      is
+         S        : constant Styles.Style := Tree_Style (Marker);
+         MW       : constant Real := Styles.Resolve (Length_Of (Marker, "markerWidth", (3.0, Styles.User)), VP_W,
+                                                     S.Font_Size);
+         MH       : constant Real := Styles.Resolve (Length_Of (Marker, "markerHeight", (3.0, Styles.User)), VP_H,
+                                                     S.Font_Size);
+         VB       : constant View_Box := Parse_View_Box (Get (Marker, "viewBox"));
+         Orient   : Orientation := Orient_Angle;
+         Rotation : Real := 0.0;
+         M        : Matrix;
+         CW, CH   : Real;
+      begin
+         if abs MW < 1.0E-9 or else abs MH < 1.0E-9 or else VB.Empty then
+            return;
+         end if;
+         declare
+            Text : constant String := Ada.Strings.Fixed.Trim (Get (Marker, "orient"), Ada.Strings.Both);
+            Pos  : Natural := Text'First;
+            V    : Real;
+            Ok   : Boolean;
+         begin
+            if Text = "auto" then
+               Orient := Orient_Auto;
+            elsif Text = "auto-start-reverse" then
+               Orient := Orient_Auto_Reverse;
+            elsif Text'Length > 0 then
+               Read_Number (Text, Pos, V, Ok);
+               if Ok then
+                  declare
+                     Unit : constant String := Text (Pos .. Text'Last);
+                  begin
+                     if Unit = "" or else Unit = "deg" then
+                        Rotation := V * Ada.Numerics.Pi / 180.0;
+                     elsif Unit = "grad" then
+                        Rotation := V * Ada.Numerics.Pi / 200.0;
+                     elsif Unit = "rad" then
+                        Rotation := V;
+                     elsif Unit = "turn" then
+                        Rotation := V * 2.0 * Ada.Numerics.Pi;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
+         case Orient is
+            when Orient_Angle => null;
+            when Orient_Auto => Rotation := Angle;
+            when Orient_Auto_Reverse => Rotation := (if Start then Angle + Ada.Numerics.Pi else Angle);
+         end case;
+         M := CTM * Translation (X, Y) * (Cos (Rotation), Sin (Rotation), -Sin (Rotation), Cos (Rotation), 0.0, 0.0);
+         if Get (Marker, "markerUnits") /= "userSpaceOnUse" then
+            M := M * Scaling (Stroke_Width, Stroke_Width);
+         end if;
+         if VB.Valid then
+            declare
+               Fit : constant Matrix :=
+                 Fit_Box (VB, 0.0, 0.0, MW, MH, Parse_Aspect (Get (Marker, "preserveAspectRatio")));
+            begin
+               --  The fit's scale alone: librsvg leaves out its alignment.
+               M := M * Scaling (Fit.A, Fit.D);
+            end;
+            CW := VB.W;
+            CH := VB.H;
+         else
+            CW := MW;
+            CH := MH;
+         end if;
+         declare
+            Saved_W : constant Real := VP_W;
+            Saved_H : constant Real := VP_H;
+
+            procedure Children is
+               C : Node_Id := XML.First_Child (Doc, Marker);
+            begin
+               while C /= No_Node loop
+                  Draw_Node (C, M, S);
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+            end Children;
+
+            procedure Clipped is
+            begin
+               if S.Overflow = Styles.Overflow_Visible then
+                  Children;
+                  return;
+               end if;
+               --  Each clip is a layer the size of the canvas: a path of
+               --  many vertices spends the work budget, and past it its
+               --  markers are left out.
+               if Filter_Work < Pixels then
+                  return;
+               end if;
+               Filter_Work := Filter_Work - Pixels;
+               if VB.Valid then
+                  With_Clip_Rectangle (M, VB.X, VB.Y, VB.W, VB.H, Children'Access);
+               else
+                  With_Clip_Rectangle (M, 0.0, 0.0, MW, MH, Children'Access);
+               end if;
+            end Clipped;
+         begin
+            VP_W := CW;
+            VP_H := CH;
+            M := M * Translation (-Horizontal (Marker, "refX"), -Vertical (Marker, "refY"));
+            Active.Replace_Element (Positive (Marker), True);
+            Effects (Marker, S, M, Clipped'Access);
+            Active.Replace_Element (Positive (Marker), False);
+            VP_W := Saved_W;
+            VP_H := Saved_H;
+         exception
+            when others =>
+               Active.Replace_Element (Positive (Marker), False);
+               VP_W := Saved_W;
+               VP_H := Saved_H;
+               raise;
+         end;
+      end Draw_Marker;
+
+      --  The markers of a path, placed as librsvg places them: the path cut
+      --  into segments (an arc one segment, a lone move a point), a start
+      --  marker where each subpath begins, a middle one at every vertex
+      --  after, an end one at the last; turned along the bisector of the
+      --  directions in and out.
+      procedure Draw_Markers (S : Styles.Style; CTM : Matrix; P : Path) is
+         type Piece is record
+            Point : Boolean := False;
+            X1, Y1, X2, Y2, X3, Y3, X4, Y4 : Real := 0.0;
+         end record;
+         package Piece_Vectors is new Ada.Containers.Vectors (Positive, Piece);
+         Pieces   : Piece_Vectors.Vector;
+         --  The path's commands, an arc one, and whether each closes.
+         Closes   : Flag_Vectors.Vector;
+         Width    : constant Real := Styles.Resolve (S.Stroke_Width, Diagonal, S.Font_Size);
+         Starts   : constant Node_Id := Lookup_Element (US (S.Marker_Start), "marker");
+         Middles  : constant Node_Id := Lookup_Element (US (S.Marker_Mid), "marker");
+         Ends     : constant Node_Id := Lookup_Element (US (S.Marker_End), "marker");
+
+         function Same (X1, Y1, X2, Y2 : Real) return Boolean is
+           (abs (X1 - X2) < 1.0 / 256.0 and then abs (Y1 - Y2) < 1.0 / 256.0);
+
+         --  The directions in and out of a piece, when it has any.
+         procedure Directions (C : Piece; Found : out Boolean; V1X, V1Y, V2X, V2Y : out Real) is
+            C12 : constant Boolean := Same (C.X1, C.Y1, C.X2, C.Y2);
+            C13 : constant Boolean := Same (C.X1, C.Y1, C.X3, C.Y3);
+            C14 : constant Boolean := Same (C.X1, C.Y1, C.X4, C.Y4);
+            C23 : constant Boolean := Same (C.X2, C.Y2, C.X3, C.Y3);
+            C24 : constant Boolean := Same (C.X2, C.Y2, C.X4, C.Y4);
+            C34 : constant Boolean := Same (C.X3, C.Y3, C.X4, C.Y4);
+         begin
+            Found := not C.Point and then not (C12 and then C13 and then C14);
+            V1X := 0.0;
+            V1Y := 0.0;
+            V2X := 0.0;
+            V2Y := 0.0;
+            if not Found then
+               return;
+            elsif C12 and then C13 then
+               V1X := C.X4 - C.X1;
+               V1Y := C.Y4 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            elsif C12 and then C34 then
+               V1X := C.X4 - C.X1;
+               V1Y := C.Y4 - C.Y1;
+               V2X := V1X;
+               V2Y := V1Y;
+            elsif C23 and then C24 then
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X1;
+               V2Y := C.Y4 - C.Y1;
+            elsif C12 then
+               V1X := C.X3 - C.X1;
+               V1Y := C.Y3 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            elsif C34 then
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X2;
+               V2Y := C.Y4 - C.Y2;
+            else
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            end if;
+         end Directions;
+
+         function Normal (A : Real) return Real is
+            Two_Pi : constant Real := 2.0 * Ada.Numerics.Pi;
+            R      : constant Real := A - Two_Pi * Real'Truncation (A / Two_Pi);
+         begin
+            return (if abs R < 1.0E-12 then 0.0 elsif R < 0.0 then R + Two_Pi else R);
+         end Normal;
+
+         function Angle_Of (VX, VY : Real) return Real is
+           (if VX = 0.0 and then VY = 0.0 then 0.0 else Normal (Arctan (VY, VX)));
+
+         function Bisect (A, B : Real) return Real is
+            Half : constant Real := (B - A) * 0.5;
+         begin
+            return (if abs Half > Ada.Numerics.Pi / 2.0 then Normal (A + Half - Ada.Numerics.Pi)
+                    else Normal (A + Half));
+         end Bisect;
+
+         --  The direction into the piece at I, looking back.
+         procedure Incoming (I : Natural; Found : out Boolean; Angle : out Real) is
+            V1X, V1Y, V2X, V2Y : Real;
+         begin
+            Found := False;
+            Angle := 0.0;
+            for K in reverse 1 .. I loop
+               exit when Pieces (K).Point;
+               Directions (Pieces (K), Found, V1X, V1Y, V2X, V2Y);
+               if Found then
+                  Angle := Angle_Of (V2X, V2Y);
+                  return;
+               end if;
+            end loop;
+         end Incoming;
+
+         procedure Outgoing (I : Positive; Found : out Boolean; Angle : out Real) is
+            V1X, V1Y, V2X, V2Y : Real;
+         begin
+            Found := False;
+            Angle := 0.0;
+            for K in I .. Pieces.Last_Index loop
+               exit when Pieces (K).Point;
+               Directions (Pieces (K), Found, V1X, V1Y, V2X, V2Y);
+               if Found then
+                  Angle := Angle_Of (V1X, V1Y);
+                  return;
+               end if;
+            end loop;
+         end Outgoing;
+
+         procedure Emit (Marker : Node_Id; X, Y, Angle : Real; Start : Boolean := False) is
+         begin
+            if Marker /= No_Node and then not Active (Positive (Marker)) and then Visits > 0 then
+               Draw_Marker (Marker, CTM, X, Y, Angle, Start, Width);
+            end if;
+         end Emit;
+      begin
+         if (Starts = No_Node and then Middles = No_Node and then Ends = No_Node) or else abs Width < 1.0E-9 then
+            return;
+         end if;
+         declare
+            Cur, Last, Start : Point;
+            State : Natural := 0;  --  0 initial, 1 new subpath, 2 in one, 3 closed
+         begin
+            for Seg of P loop
+               Last := Cur;
+               case Seg.Kind is
+                  when Move =>
+                     Closes.Append (False);
+                     Cur := Seg.P3;
+                     Start := Cur;
+                     case State is
+                        when 0 | 2 => State := 1;
+                        when 1 =>
+                           Pieces.Append (Piece'(Point => True, X1 => Last.X, Y1 => Last.Y, others => <>));
+                        when others => State := 0;
+                     end case;
+                  when Line =>
+                     Closes.Append (False);
+                     Cur := Seg.P3;
+                     Pieces.Append (Piece'(False, Last.X, Last.Y, Cur.X, Cur.Y, Last.X, Last.Y, Cur.X, Cur.Y));
+                     State := 2;
+                  when Cubic =>
+                     Cur := Seg.P3;
+                     if Seg.Arc_Part and then not Pieces.Is_Empty then
+                        declare
+                           Prior : Piece renames Pieces.Reference (Pieces.Last_Index);
+                        begin
+                           Prior.X3 := Seg.P2.X;
+                           Prior.Y3 := Seg.P2.Y;
+                           Prior.X4 := Cur.X;
+                           Prior.Y4 := Cur.Y;
+                        end;
+                     else
+                        Closes.Append (False);
+                        Pieces.Append
+                          (Piece'(False, Last.X, Last.Y, Seg.P1.X, Seg.P1.Y, Seg.P2.X, Seg.P2.Y, Cur.X, Cur.Y));
+                     end if;
+                     State := 2;
+                  when Close =>
+                     Closes.Append (True);
+                     Cur := Start;
+                     Pieces.Append (Piece'(False, Last.X, Last.Y, Cur.X, Cur.Y, Last.X, Last.Y, Cur.X, Cur.Y));
+                     State := 3;
+               end case;
+            end loop;
+            if State = 1 then
+               Pieces.Append (Piece'(Point => True, X1 => Cur.X, Y1 => Cur.Y, others => <>));
+            end if;
+         end;
+         declare
+            In_Subpath : Boolean := False;
+            Found_In, Found_Out : Boolean;
+            A_In, A_Out : Real;
+         begin
+            for I in 1 .. Pieces.Last_Index loop
+               declare
+                  C : constant Piece := Pieces (I);
+               begin
+                  if C.Point then
+                     if In_Subpath then
+                        Incoming (I - 1, Found_In, A_In);
+                        Emit (Ends, Pieces (I - 1).X4, Pieces (I - 1).Y4, A_In);
+                     end if;
+                     Emit (Middles, C.X1, C.Y1, 0.0);
+                     In_Subpath := False;
+                  elsif not In_Subpath then
+                     Outgoing (I, Found_Out, A_Out);
+                     Emit (Starts, C.X1, C.Y1, A_Out, Start => True);
+                     In_Subpath := True;
+                  else
+                     Incoming (I - 1, Found_In, A_In);
+                     Outgoing (I, Found_Out, A_Out);
+                     Emit (Middles, C.X1, C.Y1,
+                           (if Found_In and then Found_Out then Bisect (A_In, A_Out)
+                            elsif Found_In then A_In elsif Found_Out then A_Out else 0.0));
+                  end if;
+               end;
+            end loop;
+            if not Pieces.Is_Empty and then not Pieces.Last_Element.Point then
+               Incoming (Pieces.Last_Index, Found_In, A_In);
+               --  librsvg looks for a closing command just past as many
+               --  commands as there are pieces.
+               if Natural (Closes.Length) > Natural (Pieces.Length) and then Closes (Pieces.Last_Index + 1) then
+                  Outgoing (1, Found_Out, A_Out);
+                  A_In := Bisect (A_In, A_Out);
+               end if;
+               Emit (Ends, Pieces.Last_Element.X4, Pieces.Last_Element.Y4, A_In);
+            end if;
+         end;
+      end Draw_Markers;
+
       procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style) is
       begin
          if XML.Is_Foreign (Doc, N) or else Visits = 0 or else Active (Positive (N)) then
@@ -1855,6 +2209,14 @@ package body Imagelib.Codecs.SVG.Drawing is
                procedure Shape is
                begin
                   Draw_Shape (N, S, CTM);
+                  if S.Visible and then Kind in "path" | "line" | "polyline" | "polygon" then
+                     declare
+                        P : Path;
+                     begin
+                        Build_Path (N, P);
+                        Draw_Markers (S, CTM, P);
+                     end;
+                  end if;
                end Shape;
 
                procedure Picture is

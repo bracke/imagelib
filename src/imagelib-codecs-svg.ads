@@ -9,7 +9,11 @@
 --
 --  Patterns (patternUnits, patternContentUnits, patternTransform, viewBox,
 --  href inheritance) paint fills and strokes: the tile drawn at device
---  resolution and repeated through cairo's Catmull-Rom filter.
+--  resolution and repeated through cairo's Catmull-Rom filter. Markers
+--  (marker-start, -mid, -end and the marker shorthand in CSS) go on paths,
+--  lines, polylines and polygons as librsvg places them, with markerUnits,
+--  refX/refY, orient (auto, auto-start-reverse, an angle), viewBox and
+--  overflow clipping.
 --
 --  Filters run as librsvg runs them, on 8-bit premultiplied surfaces in
 --  linearRGB or sRGB: feGaussianBlur, feOffset, feFlood, feComposite (with

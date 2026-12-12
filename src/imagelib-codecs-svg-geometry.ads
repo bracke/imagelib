@@ -87,6 +87,9 @@ private package Imagelib.Codecs.SVG.Geometry is
    type Segment is record
       Kind       : Segment_Kind;
       P1, P2, P3 : Point;
+      --  A cubic continuing the arc the segment before began: an arc is
+      --  one segment to markers.
+      Arc_Part   : Boolean := False;
    end record;
 
    package Segment_Vectors is new Ada.Containers.Vectors (Positive, Segment);

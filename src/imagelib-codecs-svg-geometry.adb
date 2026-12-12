@@ -48,22 +48,22 @@ package body Imagelib.Codecs.SVG.Geometry is
 
    procedure Move_To (P : in out Path; To : Point) is
    begin
-      P.Append (Segment'(Move, To, To, To));
+      P.Append (Segment'(Move, To, To, To, False));
    end Move_To;
 
    procedure Line_To (P : in out Path; To : Point) is
    begin
-      P.Append (Segment'(Line, To, To, To));
+      P.Append (Segment'(Line, To, To, To, False));
    end Line_To;
 
    procedure Curve_To (P : in out Path; C1, C2, To : Point) is
    begin
-      P.Append (Segment'(Cubic, C1, C2, To));
+      P.Append (Segment'(Cubic, C1, C2, To, False));
    end Curve_To;
 
    procedure Close_Path (P : in out Path) is
    begin
-      P.Append (Segment'(Close, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
+      P.Append (Segment'(Close, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), False));
    end Close_Path;
 
    procedure Arc_To (P : in out Path; From : Point; RX, RY, Rotation : Real; Large, Sweep : Boolean; To : Point) is
@@ -133,6 +133,9 @@ package body Imagelib.Codecs.SVG.Geometry is
                         E  : constant Point := (if I = N then To else Map (Cos (A1), Sin (A1)));
                      begin
                         Curve_To (P, C1, C2, E);
+                        if I > 1 then
+                           P.Reference (P.Last_Index).Arc_Part := True;
+                        end if;
                      end;
                      Theta := Theta + Delta_Angle;
                   end loop;

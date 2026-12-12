@@ -210,7 +210,7 @@ package body Imagelib_Suite.SVG is
       new String'("filter-offset.svg"), new String'("filter-composite.svg"), new String'("filter-blend.svg"),
       new String'("filter-merge.svg"), new String'("filter-transfer.svg"), new String'("filter-morphology.svg"),
       new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg"),
-      new String'("pattern.svg")];
+      new String'("pattern.svg"), new String'("markers.svg")];
 
    procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);

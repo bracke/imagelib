@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <defs>
+    <clipPath id="c"><circle cx="24" cy="24" r="16"/><rect x="0" y="0" width="12" height="12"/></clipPath>
+    <clipPath id="b" clipPathUnits="objectBoundingBox"><path d="M0 0 L1 0 L0.5 1z" clip-rule="evenodd"/></clipPath>
+    <clipPath id="n"><rect x="20" y="0" width="28" height="48" transform="rotate(10 24 24)" clip-path="url(#c)"/></clipPath>
+  </defs>
+  <g clip-path="url(#c)"><rect width="48" height="24" fill="#c33"/><rect y="24" width="48" height="24" fill="#33c"/></g>
+  <rect x="30" y="30" width="16" height="16" fill="#3c3" clip-path="url(#b)"/>
+  <rect width="48" height="48" fill="#fc0" opacity="0.5" clip-path="url(#n)"/>
+</svg>

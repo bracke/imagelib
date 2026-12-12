@@ -1,6 +1,7 @@
 with "config/imagelib_tests_config.gpr";
 with "aunit.gpr";
 with "imagelib.gpr";
+with "zlib.gpr";
 
 project Imagelib_Tests is
 

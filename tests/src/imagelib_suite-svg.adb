@@ -1,12 +1,405 @@
+with Ada.Calendar;
+with Ada.Streams;
+with Ada.Strings.Fixed;
+with Ada.Strings.Unbounded;
+with Ada.Text_IO;
+
+with AUnit.Assertions;
 with AUnit.Test_Cases;
 
+with Zlib;
+
+with Imagelib;
+with Imagelib_Test_Support;
+
+--  SVG against librsvg (through gdk-pixbuf, tests/make_expected.py): real
+--  icons from the freedesktop themes at 16, 48 and 128 pixels, a fixture for
+--  each feature at 48, and hostile or broken documents refused without an
+--  exception.
+--
+--  Two renderers' anti-aliasing never agrees to the level, so images are
+--  compared premultiplied: a channel difference is weighted by its pixel's
+--  alpha. Compared straight, a pixel one renderer leaves at alpha 1 or 2
+--  has an arbitrary colour and counts as a difference of up to 255. The
+--  real icons' expected pixels are kept gzipped, to keep the fixtures small.
 package body Imagelib_Suite.SVG is
 
-   --  Placeholder until the codec is written: no tests yet.
+   use AUnit.Assertions;
+   use type Imagelib.Outcome;
+   use type Imagelib.Format;
+   use type Ada.Streams.Stream_Element_Offset;
+   use type Ada.Streams.Stream_Element;
+   use type Zlib.Status_Code;
+
+   package S renames Imagelib_Test_Support;
+
    type Case_Type is new AUnit.Test_Cases.Test_Case with null record;
 
    overriding function Name (T : Case_Type) return AUnit.Message_String is (AUnit.Format ("imagelib SVG"));
-   overriding procedure Register_Tests (T : in out Case_Type) is null;
+   overriding procedure Register_Tests (T : in out Case_Type);
+
+   procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Features (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Extent (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_SVGZ (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class);
+
+   overriding procedure Register_Tests (T : in out Case_Type) is
+   begin
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Real_Icons'Access, "real theme icons at 16, 48 and 128 match librsvg");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Features'Access, "each feature's fixture matches librsvg");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Extent'Access, "the declared size: units, viewBox, one side from the other");
+      AUnit.Test_Cases.Registration.Register_Routine (T, Test_SVGZ'Access, "a gzipped SVG draws as the SVG does");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Refused'Access, "malformed XML, bombs, cycles and huge sizes are refused or bounded");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Truncated'Access, "every truncated prefix of an SVG is refused, never raised");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Speed'Access, "a complex icon draws at 1024 x 1024 in well under a second");
+   end Register_Tests;
+
+   function Bytes (Text : String) return Imagelib.Byte_Array is
+      Result : Imagelib.Byte_Array (1 .. Text'Length);
+   begin
+      for I in Text'Range loop
+         Result (Ada.Streams.Stream_Element_Offset (I - Text'First + 1)) := Character'Pos (Text (I));
+      end loop;
+      return Result;
+   end Bytes;
+
+   function Image (N : Integer) return String is (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Both));
+
+   --  The expected pixels kept gzipped (Name without its ".gz").
+   function Expected_Gzipped (Name : String) return Imagelib.Image is
+      Packed : constant Imagelib.Byte_Array := S.Read (Name & ".gz");
+      Input  : Zlib.Byte_Array (0 .. Packed'Length - 1);
+      Status : Zlib.Status_Code;
+   begin
+      for I in Input'Range loop
+         Input (I) := Zlib.Byte (Packed (Packed'First + Ada.Streams.Stream_Element_Offset (I)));
+      end loop;
+      declare
+         Data : constant Zlib.Byte_Array := Zlib.Inflate (Input, Status);
+
+         function U32 (At_Index : Natural) return Natural is
+           (Natural (Data (Data'First + At_Index)) + 256 * Natural (Data (Data'First + At_Index + 1))
+            + 65_536 * Natural (Data (Data'First + At_Index + 2))
+            + 16_777_216 * Natural (Data (Data'First + At_Index + 3)));
+      begin
+         Assert (Status = Zlib.Ok, Name & ".gz inflates");
+         declare
+            Result : Imagelib.Image := Imagelib.Blank (U32 (0), U32 (4));
+         begin
+            for I in 0 .. 4 * Result.Width * Result.Height - 1 loop
+               Result.Pixels.Replace_Element (I, Imagelib.Byte (Data (Data'First + 8 + I)));
+            end loop;
+            return Result;
+         end;
+      end;
+   end Expected_Gzipped;
+
+   --  How far two images are apart, premultiplied: each colour channel
+   --  times its alpha, and alpha itself, all on 0 .. 255.
+   procedure Compare (A, B : Imagelib.Image; Mean : out Float; Max : out Natural) is
+      Sum : Long_Long_Integer := 0;
+
+      function Channel (Img : Imagelib.Image; P, C : Natural) return Integer is
+        (if C = 3 then Integer (Img.Pixels.Element (4 * P + 3)) * 255
+         else Integer (Img.Pixels.Element (4 * P + C)) * Integer (Img.Pixels.Element (4 * P + 3)));
+   begin
+      Max := 0;
+      for P in 0 .. A.Width * A.Height - 1 loop
+         for C in 0 .. 3 loop
+            declare
+               D : constant Natural := abs (Channel (A, P, C) - Channel (B, P, C));
+            begin
+               Sum := Sum + Long_Long_Integer (D);
+               Max := Natural'Max (Max, (D + 127) / 255);
+            end;
+         end loop;
+      end loop;
+      Mean := Float (Sum) / 255.0 / Float (4 * A.Width * A.Height);
+   end Compare;
+
+   --  Where the figures go, for the record (tests/obj/svg-accuracy.txt).
+   Report : Ada.Text_IO.File_Type;
+
+   --  Decode a fixture fitted to Side and compare it with librsvg's pixels.
+   procedure Check
+     (Fixture  : String;
+      Side     : Positive;
+      Mean_Max : Float;
+      Max_Max  : Natural;
+      Gzipped  : Boolean)
+   is
+      Expected_Name : constant String := Fixture & "." & Image (Side) & ".rgba";
+      Want   : constant Imagelib.Image :=
+        (if Gzipped then Expected_Gzipped (Expected_Name) else S.Expected (Expected_Name));
+      Actual : Imagelib.Image;
+      Status : Imagelib.Outcome;
+      Mean   : Float;
+      Max    : Natural;
+   begin
+      Imagelib.Decode (S.Read (Fixture), Actual, Status, Max_Side => Side);
+      Assert (Status = Imagelib.Decoded, Fixture & " decodes, got " & Status'Image);
+      Assert (Actual.Width = Want.Width and then Actual.Height = Want.Height,
+              Fixture & " at" & Side'Image & " is" & Want.Width'Image & " x" & Want.Height'Image & ", got"
+              & Actual.Width'Image & " x" & Actual.Height'Image);
+      Compare (Actual, Want, Mean, Max);
+      if Ada.Text_IO.Is_Open (Report) then
+         Ada.Text_IO.Put_Line (Report, Fixture & Side'Image & " mean" & Mean'Image & " max" & Max'Image);
+      end if;
+      Assert (Mean <= Mean_Max and then Max <= Max_Max,
+              Fixture & " at" & Side'Image & " matches librsvg: mean" & Mean'Image & " (allowed" & Mean_Max'Image
+              & "), max" & Max'Image & " (allowed" & Max_Max'Image & ")");
+   end Check;
+
+   ---------------------------------------------------------------------------
+
+   type Name_Access is access constant String;
+   type Name_List is array (Positive range <>) of Name_Access;
+
+   --  Freedesktop theme icons (Adwaita, Breeze, hicolor apps, Humanity),
+   --  chosen for what they use between them: linear and radial gradients
+   --  with href chains, clip paths, masks through colour-matrix filters,
+   --  Breeze's ColorScheme style classes, use, dashes, strokes of every
+   --  join, transforms, opacity.
+   Icons : constant Name_List :=
+     [
+      new String'("Adwaita-preferences-system-parental-controls-symbolic.svg"),
+      new String'("Adwaita-printer-network.svg"),
+      new String'("Adwaita-user-trash.svg"),
+      new String'("Adwaita-video-display.svg"),
+      new String'("Adwaita-weather-fog-symbolic.svg"),
+      new String'("Adwaita-x-office-addressbook.svg"),
+      new String'("breeze-antivignetting.svg"),
+      new String'("breeze-application-x-cd-image.svg"),
+      new String'("breeze-colors-luma.svg"),
+      new String'("breeze-dark-color-mode-hue-shift-negative.svg"),
+      new String'("breeze-dark-network-wireless-off.svg"),
+      new String'("breeze-dark-paint-gradient-radial.svg"),
+      new String'("breeze-edit-select-lasso.svg"),
+      new String'("breeze-folder-design.svg"),
+      new String'("breeze-korg-todo.svg"),
+      new String'("breeze-subtitlecomposer.svg"),
+      new String'("breeze-tool_elliptical_selection.svg"),
+      new String'("hicolor-kate.svg"),
+      new String'("hicolor-libreoffice-chart.svg"),
+      new String'("hicolor-orca.svg"),
+      new String'("hicolor-org.gnome.Devhelp.svg"),
+      new String'("hicolor-org.gnome.Meld.svg"),
+      new String'("hicolor-org.kde.qrca.svg"),
+      new String'("hicolor-proton-vpn-logo.svg"),
+      new String'("hicolor-texstudio.svg"),
+      new String'("Humanity-accessories-calculator.svg")];
+
+   Features : constant Name_List :=
+     [new String'("arcs.svg"), new String'("joins.svg"), new String'("caps.svg"), new String'("dashes.svg"),
+      new String'("evenodd.svg"), new String'("gradient-pad.svg"), new String'("gradient-reflect.svg"),
+      new String'("gradient-repeat.svg"), new String'("gradient-focal.svg"), new String'("aspect-xminymin-meet.svg"),
+      new String'("aspect-xmidymid-meet.svg"), new String'("aspect-xmaxymax-meet.svg"),
+      new String'("aspect-xminymax-slice.svg"), new String'("aspect-xmidymid-slice.svg"),
+      new String'("aspect-none.svg"), new String'("clip.svg"), new String'("mask.svg"), new String'("opacity.svg"),
+      new String'("css.svg"), new String'("entities.svg"), new String'("symbol.svg"), new String'("transforms.svg"),
+      new String'("switch.svg"), new String'("filter.svg")];
+
+   procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      Sides : constant array (1 .. 3) of Positive := [16, 48, 128];
+   begin
+      Ada.Text_IO.Create (Report, Ada.Text_IO.Out_File, "obj/svg-accuracy.txt");
+      for Icon of Icons loop
+         for Side of Sides loop
+            --  The mean is what the eye sees, and is held to 2 levels. The
+            --  maximum is one pixel's anti-aliasing at an edge: cairo puts
+            --  a slanted edge's ends on fifteenths of a pixel and flattens
+            --  curves into chords up to a tenth of a pixel off, so a pixel
+            --  on a thin or sharp feature may differ by a third of its
+            --  coverage.
+            Check ("svg/real/" & Icon.all, Side, Mean_Max => 2.0, Max_Max => 96, Gzipped => True);
+         end loop;
+      end loop;
+      Ada.Text_IO.Close (Report);
+   exception
+      when others =>
+         if Ada.Text_IO.Is_Open (Report) then
+            Ada.Text_IO.Close (Report);
+         end if;
+         raise;
+   end Test_Real_Icons;
+
+   procedure Test_Features (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+   begin
+      for Fixture of Features loop
+         Check ("svg/" & Fixture.all, 48, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
+         --  Straight alpha too, through the shared assertion: its mean
+         --  holds; its maximum is moot (see the package's comment).
+         S.Assert_Decodes_As
+           ("svg/" & Fixture.all, "svg/" & Fixture.all & ".48.rgba", Max_Allowed => 255, Mean_Allowed => 2.0,
+            Max_Side => 48);
+      end loop;
+      --  An image element's embedded JPEG: two JPEG decoders' IDCTs and
+      --  chroma upsampling differ by a few levels (as in the JPEG tests),
+      --  and so does resampling it to its place.
+      Check ("svg/image.svg", 48, Mean_Max => 3.0, Max_Max => 32, Gzipped => False);
+   end Test_Features;
+
+   procedure Test_Extent (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      W, H : Natural;
+   begin
+      Assert (Imagelib.Detect (S.Read ("svg/arcs.svg")) = Imagelib.SVG, "detected as SVG");
+      Assert (Imagelib.Extent (S.Read ("svg/arcs.svg"), W, H) and then W = 48 and then H = 48, "48 x 48");
+      --  2.5cm x 0.5in at 96 dpi: 94.49 x 48, rounded up.
+      Assert (Imagelib.Extent (S.Read ("svg/transforms.svg"), W, H) and then W = 95 and then H = 48,
+              "centimetres and inches, got" & W'Image & H'Image);
+      Assert (Imagelib.Extent (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"), W, H)
+              and then W = 30 and then H = 20, "the viewBox's size");
+      Assert (Imagelib.Extent (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='60' viewBox='0 0 30 20'/>"),
+                               W, H)
+              and then W = 60 and then H = 40, "the height from the width and the viewBox's aspect");
+      Assert (Imagelib.Extent (Bytes ("<svg width='100%' height='10em' viewBox='0 0 1 2'/>"), W, H)
+              and then W = 80 and then H = 160, "ems at 16px, the width from the viewBox's aspect");
+      Assert (not Imagelib.Extent (Bytes ("<svg xmlns='http://www.w3.org/2000/svg'/>"), W, H), "no size at all");
+      --  Drawn at a size asked for, wide: fitted with its aspect kept.
+      declare
+         Img    : Imagelib.Image;
+         Status : Imagelib.Outcome;
+      begin
+         Imagelib.Decode (S.Read ("svg/transforms.svg"), Img, Status, Max_Side => 190);
+         Assert (Status = Imagelib.Decoded and then Img.Width = 190 and then Img.Height = 96,
+                 "fitted to 190, got" & Img.Width'Image & Img.Height'Image);
+      end;
+   end Test_Extent;
+
+   procedure Test_SVGZ (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+   begin
+      Assert (Imagelib.Detect (S.Read ("svg/symbol.svgz")) = Imagelib.SVG, "an SVGZ is detected as SVG");
+      Check ("svg/symbol.svgz", 48, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
+   end Test_SVGZ;
+
+   Head : constant String := "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'"
+     & " width='32' height='32'>";
+
+   procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      use Ada.Strings.Unbounded;
+      Deep : Unbounded_String;
+      Bomb : Unbounded_String;
+      Uses : Unbounded_String;
+   begin
+      S.Assert_Outcome (Bytes (Head & "<rect width='4' height='4'></svg>"), Imagelib.Malformed,
+                        "a mismatched end tag");
+      S.Assert_Outcome (Bytes (Head & "<rect width='4 height='4'/></svg>"), Imagelib.Malformed,
+                        "an unbalanced quote");
+      S.Assert_Outcome (Bytes (Head & "<rect fill='&nosuch;'/></svg>"), Imagelib.Malformed, "an undefined entity");
+      S.Assert_Outcome (Bytes (Head & "</svg><g/>"), Imagelib.Malformed, "a second root");
+      S.Assert_Outcome (Bytes (Head & "<rect width='4' height='4'/>"), Imagelib.Malformed, "an unclosed root");
+      S.Assert_Outcome (Bytes (Head & "<!-- unterminated </svg>"), Imagelib.Malformed, "an unterminated comment");
+      S.Assert_Outcome (Bytes (Head & "<a>&#xFFFFFFFFF;</a></svg>"), Imagelib.Malformed,
+                        "a huge character reference");
+      S.Assert_Outcome (Bytes ("<svg:svg xmlns:svg='http://www.w3.org/2000/svg' width='8' height='8'/>"),
+                        Imagelib.Decoded, "a prefixed root");
+
+      --  A use referring to its own ancestor, two uses referring to each
+      --  other, a use referring to itself: drawn, the cycles cut.
+      S.Assert_Outcome
+        (Bytes (Head & "<g id='g'><rect width='4' height='4'/><use xlink:href='#g' x='5'/></g>"
+         & "<use id='a' xlink:href='#b'/><use id='b' xlink:href='#a'/><use id='self' href='#self'/></svg>"),
+         Imagelib.Decoded, "use cycles");
+
+      --  Uses multiplying tenfold for nine levels: a billion instances, cut
+      --  off by the drawing's budget.
+      Append (Uses, Head & "<defs><rect id='u0' width='1' height='1'/>");
+      for Level in 1 .. 9 loop
+         Append (Uses, "<g id='u" & Image (Level) & "'>");
+         for Copy in 1 .. 10 loop
+            Append (Uses, "<use xlink:href='#u" & Image (Level - 1) & "'/>");
+         end loop;
+         Append (Uses, "</g>");
+      end loop;
+      Append (Uses, "</defs><use xlink:href='#u9'/></svg>");
+      declare
+         use type Ada.Calendar.Time;
+         Start : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+      begin
+         S.Assert_Outcome (Bytes (To_String (Uses)), Imagelib.Decoded, "a billion uses");
+         Assert (Ada.Calendar.Clock - Start < 10.0, "a billion uses are cut short");
+      end;
+
+      --  Nesting deeper than the parser allows.
+      Append (Deep, Head);
+      for I in 1 .. 100_000 loop
+         Append (Deep, "<g>");
+      end loop;
+      for I in 1 .. 100_000 loop
+         Append (Deep, "</g>");
+      end loop;
+      Append (Deep, "</svg>");
+      S.Assert_Outcome (Bytes (To_String (Deep)), Imagelib.Malformed, "a nesting bomb");
+
+      --  A billion laughs.
+      Append (Bomb, "<?xml version='1.0'?><!DOCTYPE svg [<!ENTITY l0 'ha'>");
+      for Level in 1 .. 10 loop
+         Append (Bomb, "<!ENTITY l" & Image (Level) & " '");
+         for Copy in 1 .. 10 loop
+            Append (Bomb, "&l" & Image (Level - 1) & ";");
+         end loop;
+         Append (Bomb, "'>");
+      end loop;
+      Append (Bomb, "]>" & Head & "<desc>&l10;</desc></svg>");
+      S.Assert_Outcome (Bytes (To_String (Bomb)), Imagelib.Malformed, "an entity-expansion bomb");
+
+      --  Sizes beyond the limits, refused before anything is allocated.
+      S.Assert_Outcome (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='100000' height='100000'/>"),
+                        Imagelib.Over_Limit, "a huge declared size");
+      S.Assert_Outcome (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'/>"),
+                        Imagelib.Over_Limit, "a size over the caller's pixel limit",
+                        (Imagelib.Default_Limits with delta Max_Source_Pixels => 10_000));
+   end Test_Refused;
+
+   procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      Whole : constant Imagelib.Byte_Array := S.Read ("svg/entities.svg");
+      Close : Ada.Streams.Stream_Element_Offset := Whole'Last;
+   begin
+      --  Every prefix that stops short of the root's closing ">".
+      while Whole (Close) /= Character'Pos ('>') loop
+         Close := Close - 1;
+      end loop;
+      for Last in Whole'First - 1 .. Close - 1 loop
+         declare
+            Img    : Imagelib.Image;
+            Status : Imagelib.Outcome;
+         begin
+            Imagelib.Decode (Whole (Whole'First .. Last), Img, Status, Max_Side => 16);
+            Assert (Status in Imagelib.Malformed | Imagelib.Unknown_Format,
+                    "a prefix of" & Last'Image & " bytes is refused, got " & Status'Image);
+         end;
+      end loop;
+      S.Assert_Outcome (Whole, Imagelib.Decoded, "the whole document");
+   end Test_Truncated;
+
+   procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      use type Ada.Calendar.Time;
+      Img    : Imagelib.Image;
+      Status : Imagelib.Outcome;
+      Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+   begin
+      Imagelib.Decode (S.Read ("svg/real/hicolor-orca.svg"), Img, Status, Max_Side => 1024);
+      Assert (Status = Imagelib.Decoded and then Img.Width = 1024, "drawn at 1024");
+      --  Optimised it takes a few hundredths; this bound holds even for an
+      --  unoptimised build with every check on.
+      Assert (Ada.Calendar.Clock - Start < 3.0, "drawn in" & Duration'Image (Ada.Calendar.Clock - Start) & "s");
+   end Test_Speed;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is
       Result : constant AUnit.Test_Suites.Access_Test_Suite := new AUnit.Test_Suites.Test_Suite;

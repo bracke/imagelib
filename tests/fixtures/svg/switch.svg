@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" xmlns:i="http://ns.adobe.com/AdobeIllustrator/10.0/">
+  <switch>
+    <foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/" width="1" height="1"/>
+    <g i:extraneous="self"><rect x="4" y="4" width="40" height="18" fill="#3a3"/></g>
+    <rect x="4" y="4" width="40" height="18" fill="red"/>
+  </switch>
+  <rect x="4" y="26" width="18" height="18" fill="#33a" display="none"/>
+  <g visibility="hidden"><rect x="26" y="26" width="18" height="18" fill="red"/><rect x="30" y="30" width="10" height="10" fill="#a33" visibility="visible"/></g>
+</svg>

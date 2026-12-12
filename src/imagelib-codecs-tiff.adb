@@ -4,6 +4,7 @@ with Zlib;
 
 with Imagelib.Buffers;
 with Imagelib.Codecs.JPEG;
+with Imagelib.Codecs.TIFF.Fax;
 with Imagelib.Codecs.TIFF.LZW;
 with Imagelib.Inflation;
 
@@ -31,7 +32,7 @@ package body Imagelib.Codecs.TIFF is
       Samples_Per_Pixel, Rows_Per_Strip, Strip_Byte_Counts, Planar_Configuration, Predictor, Color_Map,
       Tile_Width, Tile_Length, Tile_Offsets, Tile_Byte_Counts, Ink_Set, Extra_Samples, Sample_Format,
       YCbCr_Coefficients, YCbCr_Sub_Sampling, Reference_Black_White, Image_Orientation, JPEG_Tables,
-      JPEG_Interchange, JPEG_Interchange_Length);
+      JPEG_Interchange, JPEG_Interchange_Length, T4_Options, T6_Options);
 
    Tag_Codes : constant array (Tag_Name) of Natural :=
      [Image_Width => 256, Image_Length => 257, Bits_Per_Sample => 258, Compression => 259, Photometric => 262,
@@ -40,7 +41,7 @@ package body Imagelib.Codecs.TIFF is
       Tile_Width => 322, Tile_Length => 323, Tile_Offsets => 324, Tile_Byte_Counts => 325, Ink_Set => 332,
       Extra_Samples => 338, Sample_Format => 339, YCbCr_Coefficients => 529, YCbCr_Sub_Sampling => 530,
       Reference_Black_White => 532, Image_Orientation => 274, JPEG_Tables => 347, JPEG_Interchange => 513,
-      JPEG_Interchange_Length => 514];
+      JPEG_Interchange_Length => 514, T4_Options => 292, T6_Options => 293];
 
    --  Where a tag's values are: Count values of TIFF type Kind from byte
    --  Where (counted from the file's start), already checked to lie in it.
@@ -278,6 +279,7 @@ package body Imagelib.Codecs.TIFF is
       Kept          : Big := 1;          --  Channels held per pixel: the colour ones, then any alpha
       Sub_H, Sub_V  : Big := 1;          --  YCbCr chroma subsampling
       JPEG          : Boolean := False;  --  Compression 7, or 6: each chunk a JPEG stream
+      Two_D         : Boolean := False;  --  Compression 3 with T4Options' two-dimensional coding
       --  Old-style JPEG (6) whose JPEGInterchangeFormat tag points at one
       --  whole stream for the image: the image is that one chunk.
       Interchange   : Boolean := False;
@@ -336,9 +338,22 @@ package body Imagelib.Codecs.TIFF is
       end loop;
 
       L.Scheme := Get (Compression, 1);
-      if L.Scheme not in 1 | 5 | 6 | 7 | 8 | 32_946 | 32_773 then
-         Status := Unsupported;  --  CCITT and the rest
+      if L.Scheme not in 1 .. 8 | 32_946 | 32_773 then
+         Status := Unsupported;
          return;
+      end if;
+      --  CCITT fax codes one bilevel sample; uncompressed mode is not read.
+      if L.Scheme in 2 .. 4 then
+         declare
+            Options : constant Big := (if L.Scheme = 3 then Get (T4_Options, 0) elsif L.Scheme = 4
+                                       then Get (T6_Options, 0) else 0);
+         begin
+            if L.Bits /= 1 or else L.Samples /= 1 or else Options / 2 mod 2 = 1 then
+               Status := Unsupported;
+               return;
+            end if;
+            L.Two_D := L.Scheme = 3 and then Options mod 2 = 1;
+         end;
       end if;
       L.JPEG := L.Scheme in 6 | 7;
       L.Interchange := L.Scheme = 6 and then Dir.Fields (JPEG_Interchange).Present;
@@ -557,10 +572,10 @@ package body Imagelib.Codecs.TIFF is
    --  at least up to Needed bytes; a deflated chunk may carry up to all of
    --  Output (a last strip written with all its rows). False when they do
    --  not, or are not a valid stream.
-   function Expand (Raw : Byte_Array; Scheme : Big; Output : in out Byte_Array; Needed : Big) return Boolean is
+   function Expand (Raw : Byte_Array; L : Layout; Output : in out Byte_Array; Needed : Big) return Boolean is
       Wanted : Byte_Array renames Output (Output'First .. Output'First + Offset (Needed) - 1);
    begin
-      case Scheme is
+      case L.Scheme is
          when 1 =>
             if Big (Raw'Length) < Needed then
                return False;
@@ -569,6 +584,15 @@ package body Imagelib.Codecs.TIFF is
             return True;
          when 32_773 =>
             return Unpack_Bits (Raw, Wanted);
+         when 2 .. 4 =>
+            declare
+               Ok : Boolean;
+            begin
+               Fax.Decompress
+                 (Raw, (case L.Scheme is when 2 => Fax.Modified_Huffman, when 3 => Fax.T4, when others => Fax.T6),
+                  L.Two_D, Positive (L.Chunk_Width), Wanted, Ok);
+               return Ok;
+            end;
          when 5 =>
             declare
                Last : Offset;
@@ -917,10 +941,13 @@ package body Imagelib.Codecs.TIFF is
          --  block of each component, about 1400 bytes of samples a byte at
          --  most (three components, luma sampled 4 x 4); 4096 leaves room.
          --  An arithmetic-coded stream can do better on a flat picture, and
-         --  one that does is refused: TIFF writers do not write them.
+         --  one that does is refused: TIFF writers do not write them. A fax
+         --  row takes at least a bit (T.6's one vertical code for a row like
+         --  the one above).
          Ratio : constant Big :=
            (case L.Scheme is
-               when 1 => 1, when 32_773 => 64, when 5 => 2_731, when 6 | 7 => 4_096, when others => 1_032);
+               when 1 => 1, when 32_773 => 64, when 5 => 2_731, when 6 | 7 => 4_096, when 2 .. 4 => 8 * Row_Bytes,
+               when others => 1_032);
 
          --  How a JPEG stream stores its colour, as the photometric tag says.
          Colour : constant Imagelib.Codecs.JPEG.Stored_Colour :=
@@ -1040,10 +1067,10 @@ package body Imagelib.Codecs.TIFF is
                               for I in Raw'Range loop
                                  Copy (I) := Reversed_Bits (Raw (I));
                               end loop;
-                              Ok := Expand (Copy.all, L.Scheme, Chunk.all, Needed);
+                              Ok := Expand (Copy.all, L, Chunk.all, Needed);
                               Free (Copy);
                            else
-                              Ok := Expand (Raw, L.Scheme, Chunk.all, Needed);
+                              Ok := Expand (Raw, L, Chunk.all, Needed);
                            end if;
                         end;
                         if not Ok then

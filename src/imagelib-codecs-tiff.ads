@@ -1,9 +1,10 @@
 --  TIFF 6.0 baseline and the common extensions, and BigTIFF, the first image
 --  of the file: strips and tiles, chunky or planar; uncompressed, PackBits,
 --  LZW (and its old LSB-first variant), Deflate and JPEG, with the
---  horizontal predictor; bilevel and grey of 1 to 16 bits, palette of 1 to
---  8, RGB, CMYK and subsampled YCbCr, with associated or unassociated alpha;
---  either byte order and fill order. A 16-bit sample keeps its high byte.
+--  horizontal predictor, and for bilevel images CCITT modified Huffman,
+--  T.4 (one- and two-dimensional) and T.6 fax coding; bilevel and grey of
+--  1 to 16 bits, palette of 1 to 8, RGB, CMYK and subsampled YCbCr, with
+--  associated or unassociated alpha; either byte order and fill order. A 16-bit sample keeps its high byte.
 --
 --  JPEG is compression 7, each strip or tile a JPEG stream completed by the
 --  JPEGTables tag's, 8-bit grey, RGB or YCbCr (the photometric tag, not the
@@ -12,8 +13,8 @@
 --  whole JPEG stream for the image, or whose strips are each a whole stream.
 --
 --  The Orientation tag is given (Turn), not applied: Imagelib applies it.
---  CCITT and other compressions, old-style JPEG held as bare tables and
---  entropy-coded strips, the floating-point predictor, sample formats other
+--  Fax's uncompressed mode, other compressions, old-style JPEG held as bare
+--  tables and entropy-coded strips, the floating-point predictor, sample formats other
 --  than unsigned integers and CIELab are Unsupported.
 package Imagelib.Codecs.TIFF is
 

@@ -14,6 +14,9 @@ libtiff writes them). Expected pixels come from PIL's decode
 (make_expected.py), libtiff's for TIFF, except for 16-bit grey, which PIL
 clips to 255 where imagelib keeps the high byte; that one is computed here.
 
+The fax fixtures (fax_*.tif) come from libtiff's encoders through PIL and
+ImageMagick (`magick`); `./make_tiff_fixtures.py fax` remakes only them.
+
 The orientation fixtures (orient<n>.jpg and orient<n>.tif, n = 1 .. 8) are
 made here too; their expected pixels are PIL's ImageOps.exif_transpose.
 """
@@ -413,7 +416,79 @@ def main():
     write_tiff("huge_claim.tif", 8000, 8000, {
         258: (SHORT, [8]), 259: (SHORT, [5]), 262: (SHORT, [1]), 277: (SHORT, [1]),
         278: (LONG, [8000])}, [lzw(bytes(100))])
-    make("ccitt.tif", picture(8, 4, 1, 1), 8, 4, 1, 1, 0, compression=1, more={259: (SHORT, [4])})
+
+
+# --------------------------------------------------------------------------
+# CCITT fax: modified Huffman (2), T.4 (3) and T.6 (4)
+# --------------------------------------------------------------------------
+
+def fax_picture(w, h):
+    """A bilevel page: text-like strokes, a frame, long runs (and, on a wide
+    page, runs past 2560, for the extended make-up codes), some noise."""
+    from PIL import Image, ImageDraw
+    im = Image.new("1", (w, h), 1)
+    d = ImageDraw.Draw(im)
+    d.rectangle([1, 1, w - 2, h - 2], outline=0)
+    for i in range(0, w, 11):
+        d.line([i, 3, i + h // 2, h - 4], fill=0, width=1 + i % 3)
+    d.ellipse([w // 4, h // 5, w // 2, h // 2], outline=0, fill=0)
+    d.text((5, h // 2), "Fax 0123 Ag", fill=0)
+    px = im.load()
+    noise = random.Random(w)
+    for _ in range(w * h // 40):
+        x, y = noise.randrange(w), noise.randrange(h)
+        px[x, y] = 1 - px[x, y]
+    return im
+
+
+def fax_fixtures():
+    """Fax-compressed bilevel TIFFs from libtiff's encoders, through PIL and
+    ImageMagick, with odd widths: each compression and T.4 option, strips,
+    tiles, fill order 2, WhiteIsZero and BlackIsZero. Expected pixels are
+    PIL's decode. Then hostile ones: a run past the row's end, a missing
+    EOL, a cut strip."""
+    import subprocess
+    page = fax_picture(203, 67)
+    wide = fax_picture(2701, 9)
+    pil = [("fax_g4.tif", page, dict(compression="group4")),
+           ("fax_g4_strips.tif", page, dict(compression="group4", tiffinfo={278: 9})),
+           ("fax_g4_wide.tif", wide, dict(compression="group4")),
+           ("fax_g3_1d.tif", page, dict(compression="group3")),
+           ("fax_g3_2d.tif", page, dict(compression="group3", tiffinfo={292: 1, 278: 10})),
+           ("fax_g3_2d_aligned.tif", page, dict(compression="group3", tiffinfo={292: 5})),
+           ("fax_g3_wide.tif", wide, dict(compression="group3", tiffinfo={292: 1})),
+           ("fax_mh.tif", page, dict(compression="tiff_ccitt", tiffinfo={278: 20}))]
+    for name, im, kw in pil:
+        path = os.path.join(OUT, name)
+        im.save(path, **kw)
+        expected(path)
+    png = os.path.join(OUT, "fax_source.png")
+    page.save(png)
+    magick = [("fax_magick_g3.tif", ["-compress", "Fax"]),
+              ("fax_magick_g4_tiles.tif", ["-compress", "Group4", "-define", "tiff:tile-geometry=64x32"]),
+              ("fax_magick_g4_fillorder2.tif", ["-compress", "Group4", "-define", "tiff:fill-order=lsb"]),
+              ("fax_magick_g3_whiteiszero.tif", ["-compress", "Fax", "-define", "quantum:polarity=min-is-white",
+                                                 "-define", "tiff:rows-per-strip=16"])]
+    for name, args in magick:
+        path = os.path.join(OUT, name)
+        subprocess.run(["magick", png, "-type", "bilevel"] + args + [path], check=True)
+        expected(path)
+    os.remove(png)
+
+    # Hostile: hand-made T.6 and T.4 strips (bits written MSB first).
+    def bits(text):
+        text = text.replace(" ", "")
+        text += "0" * (-len(text) % 8)
+        return bytes(int(text[i:i + 8], 2) for i in range(0, len(text), 8))
+    tags = {258: (SHORT, [1]), 262: (SHORT, [0]), 277: (SHORT, [1])}
+    # Width 8: a horizontal code (001) with a white run of 20 (0001000), past the row.
+    write_tiff("fax_run_past_row.tif", 8, 2, {**tags, 259: (SHORT, [4]), 278: (LONG, [2])},
+               [bits("001 0001000 0011 1 1 1 1")])
+    # T.4 1D: the first row begins with EOL, the second has none.
+    write_tiff("fax_missing_eol.tif", 8, 2, {**tags, 259: (SHORT, [3]), 278: (LONG, [2])},
+               [bits("000000000001 10011 10011")])
+    # T.6 cut after its first row of 64 rows.
+    write_tiff("fax_cut.tif", 8, 64, {**tags, 259: (SHORT, [4]), 278: (LONG, [64])}, [bits("1")])
 
 
 # --------------------------------------------------------------------------
@@ -672,7 +747,11 @@ def orientation_fixtures():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["fax"]:
+        fax_fixtures()
+        sys.exit()
     main()
     jpeg_fixtures()
     bigtiff_fixtures()
     orientation_fixtures()
+    fax_fixtures()

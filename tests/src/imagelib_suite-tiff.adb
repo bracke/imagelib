@@ -29,6 +29,7 @@ package body Imagelib_Suite.TIFF is
    procedure Test_Layouts (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Fax (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_JPEG (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_BigTIFF (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Orientation (T : in out AUnit.Test_Cases.Test_Case'Class);
@@ -44,7 +45,9 @@ package body Imagelib_Suite.TIFF is
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Truncated'Access, "every truncated prefix and corrupted byte of a TIFF is refused, not raised");
       AUnit.Test_Cases.Registration.Register_Routine
-        (T, Test_Refused'Access, "a self-linked directory, a strip past the end, over-limit and CCITT");
+        (T, Test_Refused'Access, "a self-linked directory, a strip past the end and over-limit");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Fax'Access, "CCITT fax: modified Huffman, T.4 1D and 2D, T.6, as libtiff decodes them; hostile ones");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_JPEG'Access, "JPEG strips and tiles, grey, RGB and YCbCr as the tags say, old-style, near libtiff");
       AUnit.Test_Cases.Registration.Register_Routine
@@ -154,6 +157,48 @@ package body Imagelib_Suite.TIFF is
             end loop;
          end loop;
       end Every_Corruption;
+
+      --  A little-endian one-strip fixture with its StripByteCounts made
+      --  every smaller count in turn: refused, not raised, once more than
+      --  Slack bytes (what may follow the last row) are cut.
+      procedure Every_Strip_Cut (Name : String; Slack : Natural) is
+         Original : constant Imagelib.Byte_Array := S.Read (Name);
+         function At_Byte (Where : Ada.Streams.Stream_Element_Offset; Size : Natural) return Natural is
+            Value : Natural := 0;
+         begin
+            for K in reverse 0 .. Ada.Streams.Stream_Element_Offset (Size) - 1 loop
+               Value := Value * 256 + Natural (Original (Original'First + Where + K));
+            end loop;
+            return Value;
+         end At_Byte;
+         Directory : constant Ada.Streams.Stream_Element_Offset :=
+           Ada.Streams.Stream_Element_Offset (At_Byte (4, 4));
+         Field     : Ada.Streams.Stream_Element_Offset := -1;
+      begin
+         for E in 0 .. Ada.Streams.Stream_Element_Offset (At_Byte (Directory, 2)) - 1 loop
+            if At_Byte (Directory + 2 + 12 * E, 2) = 279 then
+               Field := Directory + 2 + 12 * E;
+            end if;
+         end loop;
+         Assert (Field >= 0 and then At_Byte (Field + 4, 4) = 1 and then At_Byte (Field + 2, 2) = 4,
+                 Name & " has one LONG strip byte count");
+         for Count in 0 .. At_Byte (Field + 8, 4) - 1 loop
+            declare
+               Data   : Imagelib.Byte_Array := Original;
+               Result : Imagelib.Image;
+               Status : Imagelib.Outcome;
+            begin
+               for K in 0 .. 3 loop
+                  Data (Data'First + Field + 8 + Ada.Streams.Stream_Element_Offset (K)) :=
+                    Ada.Streams.Stream_Element (Count / 256 ** K mod 256);
+               end loop;
+               Imagelib.Decode (Data, Result, Status);
+               Assert (Status = Imagelib.Decoded or else Result.Pixels.Is_Empty, Name & ": a refusal is empty");
+               Assert (Status /= Imagelib.Decoded or else Count + Slack >= At_Byte (Field + 8, 4),
+                       Name & "'s strip cut to" & Count'Image & " bytes is refused");
+            end;
+         end loop;
+      end Every_Strip_Cut;
    begin
       --  Written with the directory last: only its next-directory link
       --  (4 bytes) may be cut and the image still decode.
@@ -184,7 +229,43 @@ package body Imagelib_Suite.TIFF is
       Every_Corruption ("old_jpeg_interchange.tif");
       Every_Corruption ("old_jpeg_strip.tif");
       Every_Corruption ("bigtiff_jpeg_ycbcr420.tif");
+      --  Fax, written by libtiff with its directory last.
+      Every_Prefix ("fax_g4.tif", 4);
+      Every_Prefix ("fax_g3_2d.tif", 4);
+      Every_Prefix ("fax_mh.tif", 4);
+      --  Its strip cut short: only T.6's end-of-block code after the last
+      --  row (EOFB, three bytes) may go; libtiff ends T.4 with the last row.
+      Every_Strip_Cut ("fax_g4.tif", 3);
+      Every_Strip_Cut ("fax_g3_1d.tif", 0);
+      Every_Strip_Cut ("fax_g4_wide.tif", 3);
+      Every_Corruption ("fax_g4.tif");
+      Every_Corruption ("fax_g3_2d_aligned.tif");
+      Every_Corruption ("fax_mh.tif");
+      Every_Corruption ("fax_magick_g4_tiles.tif");
    end Test_Truncated;
+
+   procedure Test_Fax (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+   begin
+      --  libtiff's encoders, through PIL: odd widths, strips, a page wider
+      --  than the longest make-up code, T.4's options.
+      Same ("fax_mh.tif");
+      Same ("fax_g3_1d.tif");
+      Same ("fax_g3_2d.tif");
+      Same ("fax_g3_2d_aligned.tif");
+      Same ("fax_g3_wide.tif");
+      Same ("fax_g4.tif");
+      Same ("fax_g4_strips.tif");
+      Same ("fax_g4_wide.tif");
+      --  Through ImageMagick: tiles, fill order 2, WhiteIsZero.
+      Same ("fax_magick_g3.tif");
+      Same ("fax_magick_g4_tiles.tif");
+      Same ("fax_magick_g4_fillorder2.tif");
+      Same ("fax_magick_g3_whiteiszero.tif");
+      S.Assert_Outcome (S.Read ("fax_run_past_row.tif"), Imagelib.Malformed, "a run past the row's end");
+      S.Assert_Outcome (S.Read ("fax_missing_eol.tif"), Imagelib.Malformed, "a T.4 row with no EOL");
+      S.Assert_Outcome (S.Read ("fax_cut.tif"), Imagelib.Malformed, "a T.6 strip ending rows early");
+   end Test_Fax;
 
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
@@ -198,7 +279,6 @@ package body Imagelib_Suite.TIFF is
       S.Assert_Outcome (S.Read ("rgb_lzw.tif"), Imagelib.Over_Limit, "a TIFF over the pixel limit", Tiny);
       S.Assert_Outcome (S.Read ("rgb_lzw.tif"), Imagelib.Over_Limit, "a TIFF over the side limit", Thin);
       S.Assert_Outcome (S.Read ("huge_claim.tif"), Imagelib.Malformed, "a few bytes declaring 64 Mpx");
-      S.Assert_Outcome (S.Read ("ccitt.tif"), Imagelib.Unsupported, "CCITT Group 4 compression");
       declare
          Data : Imagelib.Byte_Array := S.Read ("self_ifd.tif");
       begin

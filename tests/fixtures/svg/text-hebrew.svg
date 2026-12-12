@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 96 96">
+  <!-- Hebrew: bidi in a left-to-right line, direction="rtl" with mirrored
+       brackets and a number, and unicode-bidi="bidi-override". -->
+  <text x="4" y="28" font-family="DejaVu Sans" font-size="18">abc שלום def</text>
+  <text x="92" y="58" font-family="DejaVu Sans" font-size="18" direction="rtl">עברית (1-2)</text>
+  <text x="4" y="88" font-family="Noto Sans Hebrew" font-size="20" direction="rtl" unicode-bidi="bidi-override">אבג</text>
+</svg>

@@ -17,7 +17,13 @@ included (see `src/imagelib-codecs-svg.ads`). Text is drawn from the fonts'
 own outlines -- TrueType `glyf`, and CFF or CFF2 charstrings in `.otf` fonts,
 CID-keyed ones included -- read by imagelib itself, in fonts found by scanning
 the usual font directories once per process (no fontconfig, no FreeType);
-without an installed font, text is left out.
+a character the chosen font lacks comes from the next installed font that
+has it, as fontconfig orders them. Text is shaped as Pango and HarfBuzz
+shape it for librsvg: the Unicode bidi algorithm, Arabic joining, GSUB
+substitutions and GPOS kerning and mark attachment (not the Indic and
+Southeast Asian shapers' reordering). Without an installed font, text is
+left out. `src/imagelib-codecs-svg-unicode.ad?` is generated from the
+Unicode Character Database by `tools/make_unicode.py`.
 
 ```ada
 Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);

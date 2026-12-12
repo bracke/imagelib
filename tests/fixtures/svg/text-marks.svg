@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 96 96">
+  <!-- Combining marks: composed where the face has the composition, else
+       attached by GPOS mark-to-base and mark-to-mark; Hebrew points through
+       a fallback face. -->
+  <text x="4" y="30" font-family="DejaVu Sans" font-size="26">e&#x301;q&#x303;&#x323;</text>
+  <text x="4" y="62" font-family="Noto Sans" font-size="26">x&#x302;n&#x308;a&#x30A;</text>
+  <text x="4" y="90" font-family="DejaVu Serif" font-size="22">&#x5E9;&#x5C1;&#x5B8;</text>
+</svg>

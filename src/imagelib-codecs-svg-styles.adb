@@ -1,4 +1,5 @@
 with Ada.Characters.Handling;
+with Ada.Strings.Fixed;
 
 package body Imagelib.Codecs.SVG.Styles is
 
@@ -660,6 +661,14 @@ package body Imagelib.Codecs.SVG.Styles is
          elsif Lower = "rtl" then
             S.Direction := Right_To_Left;
          end if;
+      elsif Name = "font-variant-ligatures" then
+         if Inherit then
+            S.Common_Ligatures := Parent.Common_Ligatures;
+         elsif Ada.Strings.Fixed.Index (Lower, "no-common-ligatures") > 0 or else Lower in "none" | "normal" then
+            S.Common_Ligatures := False;
+         elsif Ada.Strings.Fixed.Index (Lower, "common-ligatures") > 0 then
+            S.Common_Ligatures := True;
+         end if;
       elsif Name = "unicode-bidi" then
          if Inherit then
             S.Unicode_Bidi := Parent.Unicode_Bidi;
@@ -836,6 +845,6 @@ package body Imagelib.Codecs.SVG.Styles is
       or else Name = "marker-end" or else Name = "font-family" or else Name = "font-weight"
       or else Name = "font-style" or else Name = "text-anchor" or else Name = "letter-spacing"
       or else Name = "word-spacing" or else Name = "lighting-color" or else Name = "direction"
-      or else Name = "unicode-bidi");
+      or else Name = "unicode-bidi" or else Name = "font-variant-ligatures");
 
 end Imagelib.Codecs.SVG.Styles;

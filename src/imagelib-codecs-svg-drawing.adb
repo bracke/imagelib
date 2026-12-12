@@ -6,16 +6,20 @@ with Ada.Numerics.Long_Elementary_Functions;
 with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
+with Ada.Unchecked_Deallocation;
 
 with Imagelib.Buffers;
+with Imagelib.Codecs.SVG.Bidi;
 with Imagelib.Codecs.SVG.CSS;
 with Imagelib.Codecs.SVG.Filters;
 with Imagelib.Codecs.SVG.Fonts;
+with Imagelib.Codecs.SVG.Fonts.Shaping;
 with Imagelib.Codecs.SVG.Geometry;
 with Imagelib.Codecs.SVG.Images;
 with Imagelib.Codecs.SVG.Raster;
 with Imagelib.Codecs.SVG.Stroker;
 with Imagelib.Codecs.SVG.Styles;
+with Imagelib.Codecs.SVG.Unicode;
 
 package body Imagelib.Codecs.SVG.Drawing is
 
@@ -1316,11 +1320,13 @@ package body Imagelib.Codecs.SVG.Drawing is
       ------------------------------------------------------------------------
 
       --  The faces opened for this drawing, by file.
-      Max_Faces  : constant := 8;
+      Max_Faces  : constant := 16;
       Faces      : array (1 .. Max_Faces) of Fonts.Face;
       Face_Refs  : array (1 .. Max_Faces) of Fonts.Face_Ref;
       Face_Count : Natural := 0;
       Face_Cache : Face_Maps.Map;
+      --  Shaping work left for this drawing.
+      Shape_Budget : Natural := 4_000_000;
 
       function Find_Face (S : Styles.Style) return Natural;
       function Open_Face (Ref : Fonts.Face_Ref) return Natural;
@@ -1404,6 +1410,7 @@ package body Imagelib.Codecs.SVG.Drawing is
             X, Y, DX, DY : Real := 0.0;
             Rotate     : Real := 0.0;
             Anchor     : Styles.Anchor := Styles.Anchor_Start;
+            Direction  : Styles.Text_Direction := Styles.Left_To_Right;
          end record;
          package Char_Vectors is new Ada.Containers.Vectors (Positive, Char_Info);
          Chars : Char_Vectors.Vector;
@@ -1562,12 +1569,14 @@ package body Imagelib.Codecs.SVG.Drawing is
                         Ch.Has_X := True;
                         Ch.X := XS (I);
                         Ch.Anchor := NS.Text_Anchor;
+                        Ch.Direction := NS.Direction;
                      end if;
                      if I <= YS'Last and then not Ch.Has_Y then
                         Ch.Has_Y := True;
                         Ch.Y := YS (I);
                         if I > XS'Last then
                            Ch.Anchor := NS.Text_Anchor;
+                           Ch.Direction := NS.Direction;
                         end if;
                      end if;
                      if I <= DXS'Last and then Ch.DX = 0.0 then
@@ -1591,6 +1600,197 @@ package body Imagelib.Codecs.SVG.Drawing is
                end if;
             end;
          end Walk;
+
+         --  Shape a span (From .. To, one run of character data, its dx
+         --  and dy summed from the chunk's start at Chunk_First) as Pango
+         --  lays out a span for librsvg: wrapped in the bidi controls its
+         --  unicode-bidi and direction call for, at its direction's level,
+         --  each character in the first face that has it, cut into runs of
+         --  one level, face and script, shaped, and the runs put in visual
+         --  order. Its glyphs are appended at x from the span's left edge.
+         procedure Shape_Span (Chunk_First, From, To : Positive; Width : out Real) is
+            package SH renames Fonts.Shaping;
+            use type Unicode.Script;
+            CS      : constant Styles.Style := Styles_Used (Chars (From).Style);
+            Size    : constant Real := CS.Font_Size;
+            Primary : constant Natural := Face_For (CS);
+            RTL     : constant Boolean := Styles."=" (CS.Direction, Styles.Right_To_Left);
+            Spacing : constant Real := Styles.Resolve (CS.Letter_Spacing, VP_W, Size);
+            Words   : constant Real := Styles.Resolve (CS.Word_Spacing, VP_W, Size);
+
+            type Codes_Of is array (Positive range <>) of Natural;
+            Opening : constant Codes_Of :=
+              (case CS.Unicode_Bidi is
+                  when Styles.Bidi_Normal => [1 .. 0 => 0],
+                  when Styles.Bidi_Embed => [1 => (if RTL then 16#202B# else 16#202A#)],
+                  when Styles.Bidi_Isolate => [1 => (if RTL then 16#2067# else 16#2066#)],
+                  when Styles.Bidi_Override => [1 => (if RTL then 16#202E# else 16#202D#)],
+                  when Styles.Bidi_Isolate_Override => [16#2068#, (if RTL then 16#202E# else 16#202D#)],
+                  when Styles.Bidi_Plaintext => [1 => 16#2068#]);
+            Closing : constant Codes_Of :=
+              (case CS.Unicode_Bidi is
+                  when Styles.Bidi_Normal => [1 .. 0 => 0],
+                  when Styles.Bidi_Embed | Styles.Bidi_Override => [1 => 16#202C#],
+                  when Styles.Bidi_Isolate | Styles.Bidi_Plaintext => [1 => 16#2069#],
+                  when Styles.Bidi_Isolate_Override => [16#202C#, 16#2069#]);
+
+            type Code_Access is access Bidi.Code_Array;
+            type Level_Access is access Bidi.Level_Array;
+            type Slot_Array is array (Positive range <>) of Natural;
+            type Slot_Access is access Slot_Array;
+            procedure Free is new Ada.Unchecked_Deallocation (Bidi.Code_Array, Code_Access);
+            procedure Free is new Ada.Unchecked_Deallocation (Bidi.Level_Array, Level_Access);
+            procedure Free is new Ada.Unchecked_Deallocation (Slot_Array, Slot_Access);
+
+            N      : constant Positive := To - From + 1;
+            Codes  : Code_Access := new Bidi.Code_Array (1 .. N + Opening'Length + Closing'Length);
+            Levels : Level_Access := new Bidi.Level_Array (Codes'Range);
+            Faces_Of : Slot_Access := new Slot_Array (From .. To);
+            Pen    : Real := 0.0;
+
+            function Level_Of (K : Positive) return Natural is (Levels (Opening'Length + K - From + 1));
+
+            --  The face a character is drawn in.
+            function Face_Of_Char (K : Positive) return Natural is
+               Code : constant Natural := Chars (K).Code;
+            begin
+               --  Marks and spaces stay in the face of the character before
+               --  them when it has them, as Pango keeps them.
+               if (Unicode.Script_Of (Code) = Unicode.Inherited or else Unicode.Is_Mark (Code)
+                   or else Code in 16#20# | 16#A0# | 16#2000# .. 16#200A# | 16#3000#)
+                 and then K > From
+                 and then Faces_Of (K - 1) > 0
+                 and then Fonts.Glyph_Of (Faces (Faces_Of (K - 1)), Code) > 0
+               then
+                  return Faces_Of (K - 1);
+               elsif Fonts.Glyph_Of (Faces (Primary), Code) > 0 or else Unicode.Is_Default_Ignorable (Code)
+                 or else Code < 32
+               then
+                  return Primary;
+               end if;
+               for Nth in 1 .. 3 loop
+                  declare
+                     Ref  : constant Fonts.Face_Ref :=
+                       Fonts.Fallback (US (CS.Font_Family), CS.Font_Weight,
+                                       Styles."/=" (CS.Font_Style, Styles.Upright), Code, Nth);
+                     Slot : Natural;
+                  begin
+                     exit when Fonts."=" (Ref, Fonts.No_Face);
+                     Slot := Open_Face (Ref);
+                     if Slot > 0 and then Fonts.Glyph_Of (Faces (Slot), Code) > 0 then
+                        return Slot;
+                     end if;
+                  end;
+               end loop;
+               return Primary;
+            end Face_Of_Char;
+
+            --  The runs, in logical order.
+            type Item is record
+               First, Last : Positive;
+               Level       : Natural;
+               Face        : Natural;
+            end record;
+            package Item_Vectors is new Ada.Containers.Vectors (Positive, Item);
+            Items  : Item_Vectors.Vector;
+            Script : Unicode.Script := Unicode.Common;
+         begin
+            Width := 0.0;
+            if Primary = 0 then
+               Free (Codes);
+               Free (Levels);
+               Free (Faces_Of);
+               return;
+            end if;
+            for K in Opening'Range loop
+               Codes (K) := Opening (K);
+            end loop;
+            for K in From .. To loop
+               Codes (Opening'Length + K - From + 1) := Chars (K).Code;
+            end loop;
+            for K in Closing'Range loop
+               Codes (Opening'Length + N + K) := Closing (K);
+            end loop;
+            Bidi.Resolve (Codes.all, (if RTL then 1 else 0), Levels.all);
+            for K in From .. To loop
+               Faces_Of (K) := Face_Of_Char (K);
+               if Level_Of (K) /= Bidi.Removed then
+                  declare
+                     S : constant Unicode.Script := Unicode.Script_Of (Chars (K).Code);
+                     Strong : constant Boolean :=
+                       S /= Unicode.Common and then S /= Unicode.Inherited and then S /= Unicode.Unknown;
+                  begin
+                     if Items.Is_Empty or else Items.Last_Element.Level /= Level_Of (K)
+                       or else Items.Last_Element.Face /= Faces_Of (K)
+                       or else (Strong and then Script /= Unicode.Common and then S /= Script)
+                     then
+                        Items.Append (Item'(K, K, Level_Of (K), Faces_Of (K)));
+                        Script := Unicode.Common;
+                     else
+                        Items.Reference (Items.Last_Index).Last := K;
+                     end if;
+                     if Strong then
+                        Script := S;
+                     end if;
+                  end;
+               end if;
+            end loop;
+            if not Items.Is_Empty then
+               declare
+                  Item_Levels : Bidi.Level_Array (1 .. Items.Last_Index);
+                  Order       : Bidi.Index_Array (1 .. Items.Last_Index);
+               begin
+                  for I in Item_Levels'Range loop
+                     Item_Levels (I) := Items (I).Level;
+                  end loop;
+                  Bidi.Reorder (Item_Levels, Order);
+                  for V of Order loop
+                     declare
+                        It     : constant Item := Items (V);
+                        Run    : SH.Code_Array (1 .. It.Last - It.First + 1);
+                        Shaped : SH.Shaped_Access;
+                        Scale  : constant Real := Size / Real (Fonts.Units_Per_Em (Faces (It.Face)));
+                     begin
+                        for K in Run'Range loop
+                           Run (K) := Chars (It.First + K - 1).Code;
+                        end loop;
+                        Shaped := SH.Shape
+                          (Faces (It.Face), Run, It.Level mod 2 = 1, CS.Common_Ligatures and then Spacing = 0.0,
+                           Shape_Budget);
+                        for G of Shaped.all loop
+                           declare
+                              K  : constant Positive := It.First + G.Cluster - 1;
+                              DX : constant Real := (if K = Chunk_First then 0.0 else Chars (K).DX);
+                              DY : constant Real := (if K = Chunk_First then 0.0 else Chars (K).DY);
+                           begin
+                              Glyphs.Append
+                                (Placed_Glyph'(It.Face, G.Glyph, Pen + Real (G.X_Offset) * Scale + DX,
+                                               DY - Real (G.Y_Offset) * Scale, Chars (K).Rotate, Size,
+                                               Chars (K).Style));
+                              if G.Advance /= 0 then
+                                 Pen := Pen + Real (G.Advance) * Scale + Spacing;
+                                 if Chars (K).Code = 32 then
+                                    Pen := Pen + Words;
+                                 end if;
+                              end if;
+                           end;
+                        end loop;
+                        SH.Free (Shaped);
+                     end;
+                  end loop;
+               end;
+            end if;
+            Width := Pen;
+            Free (Codes);
+            Free (Levels);
+            Free (Faces_Of);
+         exception
+            when others =>
+               Free (Codes);
+               Free (Levels);
+               Free (Faces_Of);
+               raise;
+         end Shape_Span;
       begin
          Glyphs.Clear;
          Styles_Used.Clear;
@@ -1602,6 +1802,7 @@ package body Imagelib.Codecs.SVG.Drawing is
          if not Chars (1).Has_X then
             Chars.Reference (1).Has_X := True;
             Chars.Reference (1).Anchor := S.Text_Anchor;
+            Chars.Reference (1).Direction := S.Direction;
          end if;
          if not Chars (1).Has_Y then
             Chars.Reference (1).Has_Y := True;
@@ -1615,53 +1816,58 @@ package body Imagelib.Codecs.SVG.Drawing is
                   Last : Positive := First;
                   Start_X : constant Real := (if Chars (First).Has_X then Chars (First).X else Pen_X);
                   Start_Y : constant Real := (if Chars (First).Has_Y then Chars (First).Y else Pen_Y);
-                  X, Y : Real := 0.0;
-                  Prev_Face, Prev_Glyph : Natural := 0;
-                  Prev_Run : Node_Id := No_Node;
+                  RTL     : constant Boolean := Styles."=" (Chars (First).Direction, Styles.Right_To_Left);
+                  --  The pen, advances only; dx and dy are added per character.
+                  X : Real := 0.0;
+                  DX_Sum, DY_Sum : Real := 0.0;
                   Chunk_Start : constant Natural := Natural (Glyphs.Length);
-                  Shift : Real;
+                  Shift, X0, X1, Stop : Real;
+                  Span_First : Positive;
                begin
                   while Last < Chars.Last_Index
                     and then not (Chars (Last + 1).Has_X or else Chars (Last + 1).Has_Y)
                   loop
                      Last := Last + 1;
                   end loop;
-                  for K in First .. Last loop
+                  --  Each character's dx and dy, summed from the chunk's start.
+                  for K in First + 1 .. Last loop
+                     DX_Sum := DX_Sum + Chars (K).DX;
+                     DY_Sum := DY_Sum + Chars (K).DY;
+                     Chars.Reference (K).DX := DX_Sum;
+                     Chars.Reference (K).DY := DY_Sum;
+                  end loop;
+                  --  The chunk's spans, each a run of character data shaped
+                  --  alone, placed in the chunk's direction.
+                  Span_First := First;
+                  while Span_First <= Last loop
                      declare
-                        Ch   : constant Char_Info := Chars (K);
-                        CS   : Styles.Style renames Styles_Used (Ch.Style);
-                        Face : constant Natural := Face_For (CS);
-                        Size : constant Real := CS.Font_Size;
+                        Span_Last : Positive := Span_First;
+                        Width     : Real;
+                        Origin    : constant Natural := Natural (Glyphs.Length);
                      begin
-                        if K > First then
-                           X := X + Ch.DX;
-                           Y := Y + Ch.DY;
+                        while Span_Last < Last and then Chars (Span_Last + 1).Run = Chars (Span_First).Run loop
+                           Span_Last := Span_Last + 1;
+                        end loop;
+                        Shape_Span (First, Span_First, Span_Last, Width);
+                        if RTL then
+                           X := X - Width;
                         end if;
-                        if Face > 0 then
-                           declare
-                              Glyph : constant Natural := Fonts.Glyph_Of (Faces (Face), Ch.Code);
-                              Scale : constant Real := Size / Real (Fonts.Units_Per_Em (Faces (Face)));
-                           begin
-                              if Prev_Face = Face and then Prev_Run = Ch.Run then
-                                 X := X + Real (Fonts.Kerning (Faces (Face), Prev_Glyph, Glyph)) * Scale;
-                              end if;
-                              Glyphs.Append (Placed_Glyph'(Face, Glyph, X, Y, Ch.Rotate, Size, Ch.Style));
-                              X := X + Real (Fonts.Advance (Faces (Face), Glyph)) * Scale
-                                + Styles.Resolve (CS.Letter_Spacing, VP_W, Size);
-                              if Ch.Code = 32 then
-                                 X := X + Styles.Resolve (CS.Word_Spacing, VP_W, Size);
-                              end if;
-                              Prev_Face := Face;
-                              Prev_Glyph := Glyph;
-                              Prev_Run := Ch.Run;
-                           end;
+                        for G in Origin + 1 .. Natural (Glyphs.Length) loop
+                           Glyphs.Reference (G).X := Glyphs (G).X + X;
+                        end loop;
+                        if not RTL then
+                           X := X + Width;
                         end if;
+                        Span_First := Span_Last + 1;
                      end;
                   end loop;
+                  Stop := X + (if Last > First then Chars (Last).DX else 0.0);
+                  X0 := Real'Min (0.0, Stop);
+                  X1 := Real'Max (0.0, Stop);
                   Shift := (case Chars (First).Anchor is
-                               when Styles.Anchor_Start => 0.0,
-                               when Styles.Anchor_Middle => -X / 2.0,
-                               when Styles.Anchor_End => -X);
+                               when Styles.Anchor_Start => (if RTL then -X1 else -X0),
+                               when Styles.Anchor_Middle => -(X0 + X1) / 2.0,
+                               when Styles.Anchor_End => (if RTL then -X0 else -X1));
                   for G in Chunk_Start + 1 .. Natural (Glyphs.Length) loop
                      declare
                         P : Placed_Glyph renames Glyphs.Reference (G);
@@ -1670,8 +1876,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                         P.Y := P.Y + Start_Y + Chars (First).DY;
                      end;
                   end loop;
-                  Pen_X := Start_X + X + Shift + Chars (First).DX;
-                  Pen_Y := Start_Y + Y + Chars (First).DY;
+                  Pen_X := Start_X + Stop + Shift + Chars (First).DX;
+                  Pen_Y := Start_Y + (if Last > First then Chars (Last).DY else 0.0) + Chars (First).DY;
                   First := Last + 1;
                end;
             end loop;

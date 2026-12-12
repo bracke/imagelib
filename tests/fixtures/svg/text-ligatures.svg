@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 96 96">
+  <!-- Ligature-prone words. librsvg draws none (Pango leaves liga and clig
+       out of text with a letter-spacing attribute, which librsvg always
+       sets), so neither does imagelib unless font-variant-ligatures asks. -->
+  <text x="4" y="30" font-family="DejaVu Serif" font-size="26">fiffl</text>
+  <text x="4" y="62" font-family="Noto Serif" font-size="26">office</text>
+  <text x="4" y="90" font-family="Noto Serif" font-size="22" letter-spacing="2">fi fl</text>
+</svg>

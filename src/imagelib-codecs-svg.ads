@@ -31,21 +31,28 @@
 --  ignores rotate), text-anchor per chunk, font-family (generic families
 --  and common metric aliases mapped as fontconfig maps them), font-size,
 --  font-weight, font-style, letter-spacing, word-spacing (which librsvg
---  ignores), xml:space, kerning from GPOS or kern, and fill and stroke on
+--  ignores), xml:space, direction and unicode-bidi, and fill and stroke on
 --  the glyph outlines through the same paths as shapes. Fonts come from
 --  Fonts (TrueType glyf, CFF and CFF2 outlines, CID-keyed fonts included);
---  text with no font installed is left out.
---  No textPath (librsvg draws none), no bidi or complex shaping, no
---  ligatures and no font fallback per character.
---
+--  a character the chosen face lacks is drawn in the first installed face
+--  that has it, in fontconfig's order; text with no font installed is left
+--  out. Each run of character data is shaped as Pango shapes a span for
+--  librsvg (Fonts.Shaping): the Unicode bidi algorithm (Bidi) within the
+--  span, Arabic joining forms, GSUB and GPOS with kerning and mark
+--  attachment, composition of combining marks; liga and clig only with
+--  font-variant-ligatures: common-ligatures, as librsvg forms none. Not
+--  shaped: the Indic, Southeast Asian and Hangul jamo scripts' reordering.
+--  No textPath (librsvg draws none).
+
 --  No scripting or animation: an element it cannot draw is left out, the
 --  rest is drawn.
 --
 --  The work lives in private children: XML (the parser), CSS, Styles (the
 --  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
 --  converter), Images (data: URIs), Surfaces and Filters (filter effects),
---  Fonts (font discovery and glyph outlines) and Drawing (the tree walk and
---  paint).
+--  Fonts (font discovery, glyph outlines; Fonts.CFF for Type 2
+--  charstrings, Fonts.Shaping), Bidi, Unicode (generated character tables)
+--  and Drawing (the tree walk and paint).
 package Imagelib.Codecs.SVG is
 
    --  The size the document declares: its width and height (in px, or units

@@ -392,6 +392,7 @@ package body Imagelib_Suite.SVG is
          Noise   : Unbounded_String;
          Noise_Count : Natural := 1;
          Hostile : Unbounded_String;
+         Shaping : Unbounded_String;
          type Documents is array (Positive range <>) of Unbounded_String;
       begin
          for I in 1 .. 400 loop
@@ -467,7 +468,16 @@ package body Imagelib_Suite.SVG is
                     & "&#x6F22;&#x5B57;&#x306E;&#x30C6;&#x30B9;&#x30C8;&#x304B;&#x306A;</text>");
          end loop;
          Append (Hostile, "</svg>");
-         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise, Hostile] loop
+         --  A huge run to shape: Arabic, Hebrew, brackets, combining marks
+         --  and unbalanced bidi controls, overridden right to left.
+         Append (Shaping, Head & "<text x='40' y='20' font-family='sans-serif' direction='rtl' "
+                 & "unicode-bidi='isolate-override'>");
+         for I in 1 .. 6_000 loop
+            Append (Shaping, "&#x633;&#x644;&#x627;&#x645; ab(&#x5E9;&#x5DC;[)e&#x301;&#x323;&#x202B;&#x2067;"
+                    & "&#x644;&#x627;");
+         end loop;
+         Append (Shaping, "</text></svg>");
+         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise, Hostile, Shaping] loop
             declare
                Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
                Img    : Imagelib.Image;
@@ -537,7 +547,8 @@ package body Imagelib_Suite.SVG is
    begin
       for Fixture of Name_List'[new String'("svg/entities.svg"), new String'("svg/filter-merge.svg"),
                                 new String'("svg/pattern.svg"), new String'("svg/markers.svg"),
-                                new String'("svg/text.svg"), new String'("svg/text-cff-fonts.svg")]
+                                new String'("svg/text.svg"), new String'("svg/text-cff-fonts.svg"),
+                                new String'("svg/text-arabic.svg")]
       loop
          Truncate (Fixture.all);
       end loop;
@@ -640,6 +651,40 @@ package body Imagelib_Suite.SVG is
       --  blends, CID-keyed with FDSelect, seac accents.
       Check_With ("text-cff.svg", "NimbusSans-Regular.otf NimbusRoman-Italic.otf C059-Bold.otf");
       Check_With ("text-cff-fonts.svg", "");
+      --  Shaping, against Pango and HarfBuzz, in the fonts the fallback
+      --  needs as fontconfig orders them here; held to the features'
+      --  bounds, as positions come from the same font tables.
+      Check_With ("text-arabic.svg", "NotoSansArabicUI-Regular.ttf DejaVuSans.ttf NotoSans-Regular.ttf");
+      Check_With ("text-hebrew.svg", "DejaVuSans.ttf NotoSansHebrew-Regular.ttf");
+      Check_With ("text-ligatures.svg", "DejaVuSerif.ttf NotoSerif-Regular.ttf");
+      Check_With ("text-marks.svg", "DejaVuSans.ttf NotoSans-Regular.ttf DejaVuSerif.ttf NotoSerifHebrew-Regular.ttf");
+      Check_With ("text-fallback.svg", "DejaVuSans.ttf NotoSansCJK-Regular.ttc NotoSerif-Regular.ttf "
+                  & "NotoSansHebrew-Regular.ttf NotoSansMath-Regular.ttf NotoSans-Regular.ttf "
+                  & "NotoSansArabicUI-Regular.ttf");
+      --  Ligatures when font-variant-ligatures asks for them: "office"
+      --  then draws differently (ffi as one glyph).
+      if Font_Installed ("NotoSerif-Regular.ttf") then
+         declare
+            Plain, Joined : Imagelib.Image;
+            Status : Imagelib.Outcome;
+            Text   : constant String :=
+              "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='48'><text x='4' y='34' "
+              & "font-family='Noto Serif' font-size='30'";
+            Differ : Boolean := False;
+         begin
+            Imagelib.Decode (Bytes (Text & ">office</text></svg>"), Plain, Status, Max_Side => 96);
+            Assert (Status = Imagelib.Decoded, "plain text drawn");
+            Imagelib.Decode (Bytes (Text & " font-variant-ligatures='common-ligatures'>office</text></svg>"),
+                             Joined, Status, Max_Side => 96);
+            Assert (Status = Imagelib.Decoded, "ligatured text drawn");
+            Differ := Natural (Plain.Pixels.Length) /= Natural (Joined.Pixels.Length);
+            for I in 0 .. Natural (Plain.Pixels.Length) - 1 loop
+               exit when Differ;
+               Differ := Plain.Pixels.Element (I) /= Joined.Pixels.Element (I);
+            end loop;
+            Assert (Differ, "font-variant-ligatures: common-ligatures forms ligatures");
+         end;
+      end if;
       --  The generic families as fontconfig resolves them on the machine the
       --  expected image was drawn on.
       Check_With ("text-generic.svg", "NotoSans-Regular.ttf NotoSerif-Bold.ttf DejaVuSansMono-Oblique.ttf "

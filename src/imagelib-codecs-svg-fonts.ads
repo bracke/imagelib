@@ -214,6 +214,12 @@ private
       Kern         : Natural := 0;
    end record;
 
+   --  The coverage index of a glyph in an OpenType coverage table, or -1.
+   function Coverage_Index (F : Face; Table : Natural; Glyph : Natural) return Integer;
+
+   --  The class of a glyph in an OpenType class definition table (0 when none).
+   function Class_Of (F : Face; Table : Natural; Glyph : Natural) return Natural;
+
    --  Whether Count bytes from Offset are in the face's data.
    function Has (F : Face; Offset, Count : Natural) return Boolean is
      (F.Data /= null and then Offset >= F.Origin and then Offset - F.Origin <= F.Data'Length

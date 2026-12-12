@@ -1,5 +1,6 @@
 with Ada.Characters.Handling;
 with Ada.Containers.Indefinite_Hashed_Maps;
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Environment_Variables;
@@ -862,22 +863,25 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    --  The fonts made for a character's script, as fontconfig's
    --  configuration prefers them.
-   function Script_Fonts (Code : Natural) return String is
+   function Script_Fonts (Code : Natural; Serif : Boolean) return String is
    begin
       case Code is
          when 16#0600# .. 16#06FF# | 16#0750# .. 16#077F# | 16#0870# .. 16#08FF# | 16#FB50# .. 16#FDFF#
             | 16#FE70# .. 16#FEFF# =>
-            return "notosansarabic|notonaskharabic|notosansarabicui|notonaskharabicui|notokufiarabic|dejavusans|"
+            return (if Serif then "notonaskharabic|notonaskharabicui|notoserifarabic|" else "")
+              & "notosansarabicui|notosansarabic|notonaskharabicui|notonaskharabic|notokufiarabic|dejavusans|"
               & "kacstone|kacstbook|amiri|scheherazade|freeserif|";
          when 16#0590# .. 16#05FF# | 16#FB1D# .. 16#FB4F# =>
-            return "notosanshebrew|notoserifhebrew|dejavusans|freesans|culmus|";
+            return (if Serif then "notoserifhebrew|" else "")
+              & "notosanshebrew|notoserifhebrew|dejavusans|freesans|culmus|";
          when 16#0900# .. 16#097F# =>
             return "notosansdevanagari|lohitdevanagari|freesans|";
          when 16#0E00# .. 16#0E7F# =>
             return "notosansthai|notosansthaiui|tlwgtypist|freeserif|";
          when 16#1100# .. 16#11FF# | 16#2E80# .. 16#9FFF# | 16#A960# .. 16#A97F# | 16#AC00# .. 16#D7FF#
             | 16#F900# .. 16#FAFF# | 16#FE30# .. 16#FE4F# | 16#FF00# .. 16#FFEF# | 16#20000# .. 16#3FFFF# =>
-            return "notosanscjksc|notosanscjkjp|notosanscjktc|notosanscjkkr|notosanscjkhk|notosanscjk|"
+            return (if Serif then "notoserifcjkjp|notoserifcjksc|notoserifcjk|sourcehanserif|" else "")
+              & "notosanscjkjp|notosanscjksc|notosanscjktc|notosanscjkkr|notosanscjkhk|notosanscjk|"
               & "sourcehansans|droidsansfallback|wenquanyizenhei|wenquanyimicrohei|";
          when others =>
             return "dejavusans|freesans|freeserif|";
@@ -918,6 +922,61 @@ package body Imagelib.Codecs.SVG.Fonts is
          return False;
    end Covers;
 
+   --  The folded names of a family list, each followed by a bar, generic
+   --  ones as written.
+   function Expanded_Names (Families : String) return String is
+      Result : Unbounded_String;
+      First  : Positive := Families'First;
+   begin
+      while First <= Families'Last loop
+         declare
+            Comma : Natural := Ada.Strings.Fixed.Index (Families (First .. Families'Last), ",");
+         begin
+            if Comma = 0 then
+               Comma := Families'Last + 1;
+            end if;
+            declare
+               Name : constant String :=
+                 Ada.Characters.Handling.To_Lower
+                   (Ada.Strings.Fixed.Trim (Families (First .. Comma - 1), Ada.Strings.Both));
+               Bare : constant String :=
+                 (if Name'Length >= 2 and then Name (Name'First) in '"' | ''' then
+                     Name (Name'First + 1 .. Name'Last - 1) else Name);
+            begin
+               if Bare in "serif" | "monospace" | "sans-serif" then
+                  Append (Result, Bare & "|");
+               elsif Bare'Length > 0 then
+                  Append (Result, Fold (Bare) & "|");
+               end if;
+            end;
+            First := Comma + 1;
+         end;
+      end loop;
+      return To_String (Result);
+   end Expanded_Names;
+
+   --  Whether a bar-separated list of names (starting with a bar) has one
+   --  of List's names.
+   function Listed (Names, List : String) return Boolean is
+      Start : Positive := List'First;
+   begin
+      for I in List'Range loop
+         if List (I) = '|' then
+            if I > Start and then Ada.Strings.Fixed.Index (Names, "|" & List (Start .. I - 1) & "|") > 0 then
+               return True;
+            end if;
+            Start := I + 1;
+         end if;
+      end loop;
+      return False;
+   end Listed;
+
+   --  The families fontconfig classifies as serif (45-latin.conf).
+   Serif_Classified : constant String :=
+     "dejavuserif|timesnewroman|liberationserif|tinos|nimbusroman|nimbusromanno9l|times|georgia|droidserif|"
+     & "freeserif|bitstreamveraserif|c059|p052|urwbookman|centuryschoolbook|palatino|bookman|garamond|"
+     & "cambria|caladea|";
+
    function Fallback (Families : String; Weight : Positive; Italic : Boolean; Code : Natural; Nth : Positive)
       return Face_Ref
    is
@@ -945,10 +1004,14 @@ package body Imagelib.Codecs.SVG.Fonts is
          end if;
       end Try;
 
+      --  The generic family a list falls back on, as fontconfig's
+      --  configuration has it: the generic named, or the one of a family
+      --  it classifies; sans-serif for the rest (Noto Serif among them).
+      Folded_List : constant String := "|" & Expanded_Names (Families);
       Generic_List : constant String :=
-        (if Ada.Strings.Fixed.Index (Families, "monospace") > 0 then Mono
-         elsif Ada.Strings.Fixed.Index (Families, "serif") > 0
-           and then Ada.Strings.Fixed.Index (Families, "sans-serif") = 0 then Serif
+        (if Ada.Strings.Fixed.Index (Folded_List, "|monospace|") > 0 or else Listed (Folded_List, Mono) then Mono
+         elsif Ada.Strings.Fixed.Index (Folded_List, "|serif|") > 0 or else Listed (Folded_List, Serif_Classified)
+         then Serif
          else Sans);
       Stop : Boolean := False;
    begin
@@ -973,10 +1036,113 @@ package body Imagelib.Codecs.SVG.Fonts is
                Try (Ref, Stop);
             end if;
          end Once;
+         --  The first installed name of a list.
+         function Primary (List : String) return String is
+            Start : Positive := List'First;
+         begin
+            for I in List'Range loop
+               if List (I) = '|' then
+                  if I > Start and then Catalogue.Pick (List (Start .. I - 1), Weight, Italic) /= No_Face then
+                     return List (Start .. I - 1);
+                  end if;
+                  Start := I + 1;
+               end if;
+            end loop;
+            return "";
+         end Primary;
+
+         --  A family's sub-families (Noto Sans: Noto Sans Arabic UI, Noto
+         --  Sans Hebrew and so on), alphabetically, as fontconfig's Noto
+         --  configuration lists them after it: each family's best face.
+         procedure Siblings (Name : String) is
+            type Choice is record
+               Item  : Positive;
+               Score : Natural;
+            end record;
+            package Choice_Maps is new Ada.Containers.Indefinite_Ordered_Maps (String, Choice);
+            Families_Of : Choice_Maps.Map;
+         begin
+            if Name = "" then
+               return;
+            end if;
+            for I in 1 .. Catalogue.Count loop
+               declare
+                  Info  : constant Face_Info := Catalogue.Item (I);
+                  Names : constant String := To_String (Info.Names);
+                  At_N  : constant Natural := Ada.Strings.Fixed.Index (Names, "|" & Name);
+               begin
+                  if At_N > 0 then
+                     declare
+                        Stop_At : constant Natural :=
+                          Ada.Strings.Fixed.Index (Names (At_N + 1 .. Names'Last), "|");
+                        Family  : constant String :=
+                          Names (At_N + 1 .. (if Stop_At = 0 then Names'Last else Stop_At - 1));
+                        Score   : constant Natural := Style_Score (Info, Weight, Italic);
+                     begin
+                        --  CJK families are configured apart, after the others.
+                        if Family'Length > Name'Length and then Ada.Strings.Fixed.Index (Family, "cjk") = 0
+                          and then (not Families_Of.Contains (Family) or else Families_Of (Family).Score > Score)
+                        then
+                           Families_Of.Include (Family, (I, Score));
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+            --  The families whose best face meets the style best first
+            --  (as fontconfig weighs style over these weakly bound
+            --  families), then by name.
+            declare
+               package Order_Maps is new Ada.Containers.Indefinite_Ordered_Maps (String, Positive);
+               Order : Order_Maps.Map;
+            begin
+               for Position in Families_Of.Iterate loop
+                  declare
+                     C      : constant Choice := Choice_Maps.Element (Position);
+                     Key    : constant String := C.Score'Image;
+                     Family : constant String := Choice_Maps.Key (Position);
+                     --  A UI variant just before its family, as the
+                     --  distributions' configurations list them.
+                     UI     : constant Boolean :=
+                       Family'Length > 2 and then Family (Family'Last - 1 .. Family'Last) = "ui";
+                     Name   : constant String :=
+                       (if UI then Family (Family'First .. Family'Last - 2) & "0" else Family & "1");
+                  begin
+                     Order.Include ([1 .. 12 - Key'Length => '0'] & Key & "|" & Name, C.Item);
+                  end;
+               end loop;
+               for Item of Order loop
+                  declare
+                     Info : constant Face_Info := Catalogue.Item (Item);
+                  begin
+                     Once ((Info.Path, Info.Index), Stop);
+                     exit when Stop;
+                  end;
+               end loop;
+            end;
+         end Siblings;
+
+         List_Primary    : constant String := Primary (Expanded (Families));
+         Generic_Primary : constant String := Primary (Generic_List);
       begin
-         For_Each_Of (Expanded (Families), Weight, Italic, Once'Access);
+         if List_Primary /= "" then
+            Once (Catalogue.Pick (List_Primary, Weight, Italic), Stop);
+            --  A generic family's sub-families come straight after it.
+            if Found = No_Face and then List_Primary = Generic_Primary then
+               Siblings (List_Primary);
+            end if;
+         end if;
+         if Found = No_Face then
+            For_Each_Of (Expanded (Families), Weight, Italic, Once'Access);
+         end if;
+         if Found = No_Face and then Generic_Primary /= "" and then Reads < Max_Map_Reads then
+            Once (Catalogue.Pick (Generic_Primary, Weight, Italic), Stop);
+            if Found = No_Face then
+               Siblings (Generic_Primary);
+            end if;
+         end if;
          if Found = No_Face and then Reads < Max_Map_Reads then
-            For_Each_Of (Generic_List & Script_Fonts (Code), Weight, Italic, Once'Access);
+            For_Each_Of (Generic_List & Script_Fonts (Code, Generic_List = Serif), Weight, Italic, Once'Access);
          end if;
          --  Then every face, the nearest in style first.
          if Found = No_Face and then Reads < Max_Map_Reads then
@@ -1017,7 +1183,6 @@ package body Imagelib.Codecs.SVG.Fonts is
    --  Layout tables: kerning
    ---------------------------------------------------------------------------
 
-   --  The coverage index of a glyph in a coverage table, or -1.
    function Coverage_Index (F : Face; Table : Natural; Glyph : Natural) return Integer is
       Format : constant Natural := U16 (F, Table);
       Count  : constant Natural := U16 (F, Table + 2);
@@ -1056,7 +1221,6 @@ package body Imagelib.Codecs.SVG.Fonts is
       return -1;
    end Coverage_Index;
 
-   --  The class of a glyph in a class definition table.
    function Class_Of (F : Face; Table : Natural; Glyph : Natural) return Natural is
       Format : constant Natural := U16 (F, Table);
    begin

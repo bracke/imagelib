@@ -106,6 +106,10 @@ private package Imagelib.Codecs.SVG.Styles is
       Flood_Opacity     : Real := 1.0;
       Lighting_Color    : Paint := (Kind => Solid, Value => (1.0, 1.0, 1.0, 1.0), others => <>);
       Unicode_Bidi      : Bidi_Mode := Bidi_Normal;
+      --  font-variant-ligatures: common-ligatures (liga, clig). Off for
+      --  normal, as librsvg draws text (Pango leaves ligatures out of text
+      --  with a letter-spacing attribute, which librsvg always sets).
+      Common_Ligatures  : Boolean := False;
    end record;
 
    --  The style an element starts from: its parent's inherited properties,

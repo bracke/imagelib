@@ -1,7 +1,13 @@
---  TIFF 6.0 baseline and the common extensions: strips and tiles,
---  uncompressed, PackBits, LZW and Deflate with the horizontal predictor,
---  bilevel, grey, palette, RGB(A) and CMYK, 1-16 bits; the first image of the
---  file.
+--  TIFF 6.0 baseline and the common extensions, the first image of the
+--  file: strips and tiles, chunky or planar; uncompressed, PackBits, LZW
+--  (and its old LSB-first variant) and Deflate, with the horizontal
+--  predictor; bilevel and grey of 1 to 16 bits, palette of 1 to 8, RGB,
+--  CMYK and subsampled YCbCr, with associated or unassociated alpha;
+--  either byte order and fill order. A 16-bit sample keeps its high byte.
+--  The Orientation tag is not applied: the image comes back as stored,
+--  as PIL gives it. JPEG, CCITT and other compressions, the floating-point
+--  predictor, sample formats other than unsigned integers, CIELab and
+--  BigTIFF are Unsupported.
 package Imagelib.Codecs.TIFF is
 
    --  The size the image declares, from its header alone.

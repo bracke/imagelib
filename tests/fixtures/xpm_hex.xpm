@@ -1,0 +1,15 @@
+/* XPM */
+static char * xpm_hex[] = {
+/* columns rows colors cpp */
+"8 6 4 1",
+".	c #FF0000",
+"#	c #00ff80",
+"a	c None",
+"b	c #123456",
+/* pixels */
+"aa.b#.#.",
+"ab#b.#.#",
+"ba#b#.#b",
+"##..####",
+"aa####ba",
+".ab##a.a"};

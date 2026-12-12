@@ -1,0 +1,23 @@
+/* XPM */
+static char * xpm_names[] = {
+/* columns rows colors cpp */
+"10 7 11 1 3 4",
+".	c RED",
+"#	c darkslategray",
+"a	c LIGHTGOLDENRODYELLOW",
+"b	c navy",
+"c	c GRaY50",
+"d	c medium sea green",
+"e	s mask c none m white",
+"f	m black g4 #888 g #A0A0A0 c #1F2E3D",
+"g	m white g #A0A0A0",
+"h	c #FFFF00000000",
+"i	c #fa0",
+/* pixels */
+"chh.hid#cd",
+"cfdaffa.c.",
+"de.gedeh.f",
+".ahb#bfdgd",
+"gcf#hdc.e#",
+"bdghdadcg#",
+"cidca#iacf"};

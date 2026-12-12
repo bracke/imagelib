@@ -7,3 +7,4 @@ tests/obj/
 tests/bin/
 tests/alire/
 tests/config/
+!tests/fixtures/**/*.gz

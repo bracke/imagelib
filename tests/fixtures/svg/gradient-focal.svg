@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <defs>
+    <radialGradient id="base"><stop offset="0" stop-color="white"/><stop offset="0.7" stop-color="#48f"/><stop offset="1" stop-color="#004"/></radialGradient>
+    <radialGradient id="f" xlink:href="#base" fx="0.3" fy="0.25" r="0.5"/>
+    <radialGradient id="g" xlink:href="#f" gradientTransform="rotate(30 .5 .5) scale(1 .7)" fx="0.9" fy="0.5"/>
+  </defs>
+  <circle cx="14" cy="14" r="12" fill="url(#f)"/>
+  <ellipse cx="34" cy="34" rx="13" ry="10" fill="url(#g)"/>
+  <rect x="26" y="2" width="20" height="20" fill="url(#missing) #c33"/>
+</svg>

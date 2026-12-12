@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <defs>
+    <symbol id="s" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" stroke="#000" stroke-width="1"/><rect x="-5" y="4" width="20" height="2"/></symbol>
+    <g id="dot"><circle r="3"/></g>
+  </defs>
+  <use xlink:href="#s" x="2" y="2" width="20" height="20" fill="#d33"/>
+  <use href="#s" x="26" y="2" width="20" height="10" fill="#3d3"/>
+  <use xlink:href="#dot" x="10" y="36" fill="#33d" transform="rotate(10)"/>
+  <use xlink:href="#dot" x="30" y="36" style="fill:orange"/>
+  <svg:g xmlns:svg="http://www.w3.org/2000/svg"><svg:rect x="38" y="30" width="8" height="8" fill="purple"/></svg:g>
+</svg>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [
+  <!ENTITY ns_svg "http://www.w3.org/2000/svg">
+  <!ENTITY main "#1a6">
+  <!ENTITY shape "M4 4 L44 4 L24 40 z">
+  <!-- a comment in the subset -->
+]>
+<?some-pi data?>
+<svg xmlns="&ns_svg;" width="48" height="48">
+  <path d="&shape;" fill="&main;" stroke="&#x23;003" stroke-width="&#50;"/>
+  <rect x="20" y="10" width="8" height="8" fill='&#35;fff'/>
+</svg>

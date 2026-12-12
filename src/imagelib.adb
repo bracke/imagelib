@@ -152,8 +152,10 @@ package body Imagelib is
         and then At_Offset (Data, 4) + 256 * At_Offset (Data, 5) in 1 .. 4096
       then
          return ICO;
-      elsif Starts_With (Data, "II*" & ASCII.NUL) or else Starts_With (Data, "MM" & ASCII.NUL & '*') then
-         return TIFF;
+      elsif Starts_With (Data, "II*" & ASCII.NUL) or else Starts_With (Data, "MM" & ASCII.NUL & '*')
+        or else Starts_With (Data, "II+" & ASCII.NUL) or else Starts_With (Data, "MM" & ASCII.NUL & '+')
+      then
+         return TIFF;  --  classic, or BigTIFF
       elsif Starts_With (Data, "RIFF") and then Data'Length >= 12
         and then Starts_With (Data (Data'First + 8 .. Data'Last), "WEBP")
       then
@@ -204,20 +206,20 @@ package body Imagelib is
    --  Extent and decode
    ---------------------------------------------------------------------------
 
-   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
+   --  The extent of an image that has no orientation.
+   function Unoriented_Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
    begin
       Width  := 0;
       Height := 0;
       case Detect (Data) is
          when Unknown => return False;
+         when JPEG | TIFF => return False;
          when PNG  => return Imagelib.Codecs.PNG.Extent (Data, Width, Height);
-         when JPEG => return Imagelib.Codecs.JPEG.Extent (Data, Width, Height);
          when GIF  => return Imagelib.Codecs.GIF.Extent (Data, Width, Height);
          when BMP  => return Imagelib.Codecs.BMP.Extent (Data, Width, Height);
          when ICO  => return Imagelib.Codecs.ICO.Extent (Data, Width, Height);
          when PNM  => return Imagelib.Codecs.PNM.Extent (Data, Width, Height);
          when XPM  => return Imagelib.Codecs.XPM.Extent (Data, Width, Height);
-         when TIFF => return Imagelib.Codecs.TIFF.Extent (Data, Width, Height);
          when WebP => return Imagelib.Codecs.WebP.Extent (Data, Width, Height);
          when SVG  =>
             if Is_Gzip (Data) then
@@ -231,6 +233,38 @@ package body Imagelib is
             end if;
             return Imagelib.Codecs.SVG.Extent (Data, Width, Height);
       end case;
+   end Unoriented_Extent;
+
+   function Extent
+     (Data   : Byte_Array;
+      Width  : out Natural;
+      Height : out Natural;
+      Orient : Boolean := True) return Boolean
+   is
+      Turn  : Imagelib.Codecs.Orientation := 1;
+      Found : Boolean;
+   begin
+      Width  := 0;
+      Height := 0;
+      case Detect (Data) is
+         when JPEG => Found := Imagelib.Codecs.JPEG.Extent (Data, Width, Height, Turn);
+         when TIFF => Found := Imagelib.Codecs.TIFF.Extent (Data, Width, Height, Turn);
+         when others => return Unoriented_Extent (Data, Width, Height);
+      end case;
+      if Found and then Orient and then Imagelib.Codecs.Swaps (Turn) then
+         declare
+            Stored_Width : constant Natural := Width;
+         begin
+            Width  := Height;
+            Height := Stored_Width;
+         end;
+      end if;
+      return Found;
+   exception
+      when others =>
+         Width  := 0;
+         Height := 0;
+         return False;
    end Extent;
 
    procedure Fit
@@ -281,15 +315,55 @@ package body Imagelib is
       Imagelib.Codecs.SVG.Render (Data, Fit_W, Fit_H, Bounds, Result, Status);
    end Render_SVG;
 
+   --  Source turned as Turn says, to be seen upright.
+   function Oriented (Source : Image; Turn : Imagelib.Codecs.Orientation) return Image is
+      W      : constant Natural := Source.Width;
+      H      : constant Natural := Source.Height;
+      Result : Image :=
+        (if Imagelib.Codecs.Swaps (Turn) then Blank (H, W) else Blank (W, H));
+   begin
+      if Turn = 1 then
+         return Source;
+      end if;
+      for Y in 0 .. H - 1 loop
+         for X in 0 .. W - 1 loop
+            declare
+               --  Where the stored pixel (X, Y) goes.
+               To_X : constant Natural :=
+                 (case Turn is
+                     when 1 | 4 => X,
+                     when 2 | 3 => W - 1 - X,
+                     when 5 | 8 => Y,
+                     when 6 | 7 => H - 1 - Y);
+               To_Y : constant Natural :=
+                 (case Turn is
+                     when 1 | 2 => Y,
+                     when 3 | 4 => H - 1 - Y,
+                     when 5 | 6 => X,
+                     when 7 | 8 => W - 1 - X);
+               From : constant Natural := 4 * (Y * W + X);
+               To   : constant Natural := 4 * (To_Y * Result.Width + To_X);
+            begin
+               for C in 0 .. 3 loop
+                  Result.Pixels.Replace_Element (To + C, Source.Pixels.Element (From + C));
+               end loop;
+            end;
+         end loop;
+      end loop;
+      return Result;
+   end Oriented;
+
    procedure Decode
      (Data     : Byte_Array;
       Result   : out Image;
       Status   : out Outcome;
       Max_Side : Natural := 0;
       Upscale  : Boolean := False;
-      Bounds   : Limits := Default_Limits)
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True)
    is
       Kind : constant Format := Detect (Data);
+      Turn : Imagelib.Codecs.Orientation := 1;
    begin
       Result := (others => <>);
       if Data'Length > Offset (Bounds.Max_Input_Bytes) then
@@ -319,19 +393,23 @@ package body Imagelib is
             end if;
             return;
          when PNG  => Imagelib.Codecs.PNG.Decode (Data, Bounds, Result, Status);
-         when JPEG => Imagelib.Codecs.JPEG.Decode (Data, Bounds, Result, Status);
+         when JPEG => Imagelib.Codecs.JPEG.Decode (Data, Bounds, Result, Status, Turn);
          when GIF  => Imagelib.Codecs.GIF.Decode (Data, Bounds, Result, Status);
          when BMP  => Imagelib.Codecs.BMP.Decode (Data, Bounds, Result, Status);
          when ICO  => Imagelib.Codecs.ICO.Decode (Data, Bounds, Result, Status);
          when PNM  => Imagelib.Codecs.PNM.Decode (Data, Bounds, Result, Status);
          when XPM  => Imagelib.Codecs.XPM.Decode (Data, Bounds, Result, Status);
-         when TIFF => Imagelib.Codecs.TIFF.Decode (Data, Bounds, Result, Status);
+         when TIFF => Imagelib.Codecs.TIFF.Decode (Data, Bounds, Result, Status, Turn);
          when WebP => Imagelib.Codecs.WebP.Decode (Data, Bounds, Result, Status);
       end case;
 
       if Status /= Decoded then
          Result := (others => <>);
          return;
+      end if;
+      --  Turned upright first, so what is fitted is the upright image.
+      if Orient and then Turn /= 1 then
+         Result := Oriented (Result, Turn);
       end if;
       --  A raster fitted to Max_Side: down when larger, up only if asked.
       if Max_Side > 0 and then Result.Width > 0 and then Result.Height > 0
@@ -360,7 +438,8 @@ package body Imagelib is
       Status   : out Outcome;
       Max_Side : Natural := 0;
       Upscale  : Boolean := False;
-      Bounds   : Limits := Default_Limits)
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True)
    is
       use type Ada.Directories.File_Size;
       use type Ada.Directories.File_Kind;
@@ -389,7 +468,7 @@ package body Imagelib is
             Status := Unreadable;
             return;
          end if;
-         Decode (Buffer.all, Result, Status, Max_Side, Upscale, Bounds);
+         Decode (Buffer.all, Result, Status, Max_Side, Upscale, Bounds, Orient);
       end;
    exception
       --  A file that went away, or could not be opened or read.

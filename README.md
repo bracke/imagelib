@@ -2,8 +2,15 @@
 
 Native Ada 2022 image decoding, with no C library: PNG, JPEG (through
 [jpeglib](../jpeglib)), GIF (through [giflib](../giflib)), BMP, ICO, PNM, XPM,
-TIFF and WebP, and SVG at icon grade, to straight-alpha RGBA scaled to the size
-asked for. It replaces gdk-pixbuf in launcher and files.
+TIFF (classic and BigTIFF; uncompressed, PackBits, LZW, Deflate and JPEG) and
+WebP, and SVG at icon grade, to straight-alpha RGBA scaled to the size asked
+for. It replaces gdk-pixbuf in launcher and files.
+
+A photo is turned upright as its orientation says -- a JPEG's EXIF block, a
+TIFF's Orientation tag -- before it is scaled, as browsers and most viewers
+show it (gdk-pixbuf's plain loader did not). `Orient => False` gives the
+pixels as stored; `Extent` reports the size `Decode` will give, so with the
+same `Orient`.
 
 ```ada
 Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);

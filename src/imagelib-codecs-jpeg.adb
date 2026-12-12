@@ -4,6 +4,7 @@ with Jpeglib.Decoding;
 with Jpeglib.Errors;
 with Jpeglib.Images;
 with Jpeglib.Limits;
+with Jpeglib.Metadata;
 with Jpeglib.Results;
 with Jpeglib.Streams;
 
@@ -24,6 +25,22 @@ package body Imagelib.Codecs.JPEG is
       I      : Positive := 1;
    begin
       for B of Data loop
+         Result (I) := Jpeglib.Byte (B);
+         I := I + 1;
+      end loop;
+      return Result;
+   end Copy_Of;
+
+   --  Head then Tail, the same way.
+   function Copy_Of (Head, Tail : Byte_Array) return Copy_Access is
+      Result : constant Copy_Access := new Jpeglib.Streams.Byte_Array (1 .. Head'Length + Tail'Length);
+      I      : Positive := 1;
+   begin
+      for B of Head loop
+         Result (I) := Jpeglib.Byte (B);
+         I := I + 1;
+      end loop;
+      for B of Tail loop
          Result (I) := Jpeglib.Byte (B);
          I := I + 1;
       end loop;
@@ -55,7 +72,20 @@ package body Imagelib.Codecs.JPEG is
            Max_Coefficient_Bytes => Jpeglib.Byte_Count (8 * 4 * Pixels + 1_048_576));
    end Limits_For;
 
-   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
+   --  The orientation a header's EXIF block gives, 1 without one; the
+   --  orientations are listed in EXIF's order, from 1.
+   function Turn_Of (Info : Jpeglib.Decoding.Image_Info) return Orientation is
+      Code : constant Natural := Jpeglib.Metadata.Exif_Orientation'Pos (Info.Exif_Orientation);
+   begin
+      return (if Info.Has_Exif_Orientation and then Code in Orientation then Code else 1);
+   end Turn_Of;
+
+   function Extent
+     (Data   : Byte_Array;
+      Width  : out Natural;
+      Height : out Natural;
+      Turn   : out Orientation) return Boolean
+   is
       Storage : Copy_Access := Copy_Of (Data);
       Input   : aliased Jpeglib.Streams.Memory_Source;
       Decoder : Jpeglib.Decoding.Decoder;
@@ -63,6 +93,7 @@ package body Imagelib.Codecs.JPEG is
    begin
       Width  := 0;
       Height := 0;
+      Turn   := 1;
       Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
       Jpeglib.Decoding.Initialize (Decoder, Input'Access);
       Read := Jpeglib.Decoding.Read_Header (Decoder);
@@ -73,6 +104,7 @@ package body Imagelib.Codecs.JPEG is
             if Info.Height_Defined then
                Width  := Natural (Info.Width);
                Height := Natural (Info.Height);
+               Turn   := Turn_Of (Info);
             end if;
          end;
       end if;
@@ -86,10 +118,17 @@ package body Imagelib.Codecs.JPEG is
          Free (Storage);
          Width  := 0;
          Height := 0;
+         Turn   := 1;
          return False;
    end Extent;
 
-   procedure Decode (Data : Byte_Array; Bounds : Limits; Result : out Image; Status : out Outcome) is
+   procedure Decode
+     (Data   : Byte_Array;
+      Bounds : Limits;
+      Result : out Image;
+      Status : out Outcome;
+      Turn   : out Orientation)
+   is
       Storage : Copy_Access := Copy_Of (Data);
       Pixels  : Jpeglib.Streams.Byte_Array_Access;
       Input   : aliased Jpeglib.Streams.Memory_Source;
@@ -97,6 +136,7 @@ package body Imagelib.Codecs.JPEG is
       Step : Jpeglib.Results.Result;
    begin
       Result := (others => <>);
+      Turn   := 1;
       Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
       Jpeglib.Decoding.Initialize
         (Decoder, Input'Access,
@@ -106,6 +146,7 @@ package body Imagelib.Codecs.JPEG is
       if not Jpeglib.Results.Succeeded (Step) then
          Status := Status_Of (Step);
          Jpeglib.Decoding.Finalize (Decoder);
+         Free (Storage);
          return;
       end if;
 
@@ -154,6 +195,7 @@ package body Imagelib.Codecs.JPEG is
                Result.Pixels.Replace_Element (I, Byte (Pixels (I + 1)));
             end loop;
             Free (Pixels);
+            Turn   := Turn_Of (Info);
             Status := Decoded;
          end;
       end;
@@ -166,6 +208,112 @@ package body Imagelib.Codecs.JPEG is
          Free (Pixels);
          Result := (others => <>);
          Status := Malformed;
+         Turn   := 1;
    end Decode;
+
+   procedure Decode_Embedded
+     (Tables     : Byte_Array;
+      Stream     : Byte_Array;
+      Colour     : Stored_Colour;
+      Bounds     : Limits;
+      Width      : Positive;
+      Least_Rows : Positive;
+      Most_Rows  : Positive;
+      Output     : in out Byte_Array;
+      Status     : out Outcome)
+   is
+      use type Ada.Streams.Stream_Element_Offset;
+      use type Ada.Streams.Stream_Element;
+
+      subtype Offset is Ada.Streams.Stream_Element_Offset;
+
+      Channels : constant Positive := (if Colour = Grey then 1 else 3);
+
+      --  Tables without a closing EOI, Stream without an opening SOI.
+      Head_Last  : constant Offset :=
+        (if Tables'Length >= 4 and then Tables (Tables'Last - 1) = 16#FF# and then Tables (Tables'Last) = 16#D9#
+         then Tables'Last - 2 else Tables'Last);
+      Body_First : constant Offset :=
+        (if Tables'Length > 0 and then Stream'Length >= 2 and then Stream (Stream'First) = 16#FF#
+           and then Stream (Stream'First + 1) = 16#D8#
+         then Stream'First + 2 else Stream'First);
+
+      Storage : Copy_Access :=
+        Copy_Of (Tables (Tables'First .. Head_Last), Stream (Body_First .. Stream'Last));
+      Pixels  : Jpeglib.Streams.Byte_Array_Access;
+      Input   : aliased Jpeglib.Streams.Memory_Source;
+      Decoder : Jpeglib.Decoding.Decoder;
+      Step    : Jpeglib.Results.Result;
+      Format  : constant Jpeglib.Images.Pixel_Format :=
+        (if Colour = Grey then Jpeglib.Images.Gray_8 else Jpeglib.Images.RGB_24);
+      Model   : constant Jpeglib.Encoded_Color_Model :=
+        (case Colour is
+            when Grey  => Jpeglib.Grayscale,
+            when YCbCr => Jpeglib.YCbCr,
+            when RGB   => Jpeglib.RGB);
+
+      procedure Release is
+      begin
+         Jpeglib.Decoding.Finalize (Decoder);
+         Free (Storage);
+         Free (Pixels);
+      end Release;
+   begin
+      Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
+      Jpeglib.Decoding.Initialize
+        (Decoder, Input'Access, (Output_Format => Format, Color_Model => Model, others => <>), Limits_For (Bounds));
+      Step := Jpeglib.Decoding.Read_Header (Decoder);
+      if not Jpeglib.Results.Succeeded (Step) then
+         Status := Status_Of (Step);
+         Release;
+         return;
+      end if;
+
+      declare
+         Info : constant Jpeglib.Decoding.Image_Info := Jpeglib.Decoding.Header (Decoder);
+      begin
+         --  The stream must be the strip or tile the container says it is.
+         if not Info.Height_Defined
+           or else Natural (Info.Components) /= Channels
+           or else Natural (Info.Width) /= Width
+           or else Natural (Info.Height) not in Least_Rows .. Most_Rows
+           or else Output'Length < Offset (Channels * Width * Most_Rows)
+         then
+            Status := Malformed;
+            Release;
+            return;
+         end if;
+         declare
+            Bytes : constant Natural := Channels * Width * Natural (Info.Height);
+            View  : Jpeglib.Images.Mutable_Image_View :=
+              (Descriptor =>
+                 (Width            => Info.Width,
+                  Height           => Info.Height,
+                  Format           => Format,
+                  Stride           => Jpeglib.Row_Stride (Channels * Width),
+                  Accessible_Bytes => Jpeglib.Byte_Count (Bytes)),
+               Storage => null);
+         begin
+            Pixels := new Jpeglib.Streams.Byte_Array (1 .. Bytes);
+            View.Storage := Pixels;
+            Step := Jpeglib.Decoding.Decode_Image (Decoder, View);
+            if not Jpeglib.Results.Succeeded (Step) then
+               Status := Status_Of (Step);
+               Release;
+               return;
+            end if;
+            for I in 0 .. Bytes - 1 loop
+               Output (Output'First + Offset (I)) := Byte (Pixels (I + 1));
+            end loop;
+         end;
+      end;
+      Release;
+      Status := Decoded;
+   exception
+      --  As Decode: anything raised is a stream jpeglib could not survive.
+      when others =>
+         Release;
+         Status := Malformed;
+   end Decode_Embedded;
 
 end Imagelib.Codecs.JPEG;

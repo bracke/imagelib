@@ -3,6 +3,7 @@ with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Streams;
 with Ada.Strings.Fixed;
+with Ada.Strings.Maps;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 
@@ -748,6 +749,11 @@ package body Imagelib_Suite.SVG is
       function Lines_In (Text : String) return Natural is
         (Ada.Strings.Fixed.Count (Text, [LF]));
 
+      --  Paths with every backslash made a slash: on Windows the reader
+      --  joins and reports paths with backslashes, which is right there.
+      function Slashed (Text : String) return String is
+        (Ada.Strings.Fixed.Translate (Text, Ada.Strings.Maps.To_Mapping ("\", "/")));
+
       procedure Write (Name : String; Text : String) is
          File : Ada.Text_IO.File_Type;
       begin
@@ -767,14 +773,14 @@ package body Imagelib_Suite.SVG is
       --  and to itself read nothing more, the missing includes nothing, the
       --  file that is not well-formed nothing.
       Assert (Probe.Found (Main), "the fixture is read");
-      Assert (Probe.Files (Main) = Main & LF & Fixture & "/conf.d/10-generic.conf" & LF
+      Assert (Slashed (Probe.Files (Main)) = Slashed (Main & LF & Fixture & "/conf.d/10-generic.conf" & LF
               & Fixture & "/conf.d/20-aliases.conf" & LF & Fixture & "/conf.d/30-languages.conf" & LF
-              & Fixture & "/conf.d/40-cycle.conf" & LF,
+              & Fixture & "/conf.d/40-cycle.conf" & LF),
               "files read: " & Probe.Files (Main));
       --  Its directories: relative to it, under XDG_DATA_HOME, and
       --  /usr/share/fonts once (with and without its slash).
-      Assert (Probe.Directories (Main) = Fixture & "/fonts" & LF
-              & Ada.Environment_Variables.Value ("XDG_DATA_HOME") & "/fonts" & LF & "/usr/share/fonts" & LF,
+      Assert (Slashed (Probe.Directories (Main)) = Slashed (Fixture & "/fonts" & LF
+              & Ada.Environment_Variables.Value ("XDG_DATA_HOME") & "/fonts" & LF & "/usr/share/fonts" & LF),
               "directories: " & Probe.Directories (Main));
       --  The 49-sansserif rule, the aliases (prefer before, accept after,
       --  default at the end), bindings weak, same and strong, an

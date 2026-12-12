@@ -1,15 +1,366 @@
 with Ada.Characters.Handling;
+with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
-with Ada.Strings.Unbounded;
+with Ada.Strings.Hash;
+with Ada.Unchecked_Deallocation;
+
+with Imagelib.Codecs.SVG.Fonts.CFF;
 
 package body Imagelib.Codecs.SVG.Fonts is
 
    use Ada.Strings.Unbounded;
-   package TF renames Textrender.Fonts;
+
+   procedure Free is new Ada.Unchecked_Deallocation (Font_Data, Font_Data_Access);
+
+   --  The largest font file read.
+   Max_File : constant := 256 * 1024 * 1024;
+
+   ---------------------------------------------------------------------------
+   --  Bytes
+   ---------------------------------------------------------------------------
+
+   function U8 (F : Face; Offset : Natural) return Natural is
+     (if Has (F, Offset, 1) then Natural (F.Data (Offset - F.Origin)) else 0);
+
+   function U16 (F : Face; Offset : Natural) return Natural is
+     (if Has (F, Offset, 2) then Natural (F.Data (Offset - F.Origin)) * 256 + Natural (F.Data (Offset - F.Origin + 1))
+      else 0);
+
+   function I16 (F : Face; Offset : Natural) return Integer is
+     (if U16 (F, Offset) >= 32_768 then U16 (F, Offset) - 65_536 else U16 (F, Offset));
+
+   function U32 (F : Face; Offset : Natural) return Natural is
+     (if U16 (F, Offset) >= 32_768 then 0 else U16 (F, Offset) * 65_536 + U16 (F, Offset + 2));
+
+   --  Count bytes of a file from an offset, or null.
+   function Load (Path : String; From : Natural; Count : Natural) return Font_Data_Access is
+      use Ada.Streams;
+      use Ada.Streams.Stream_IO;
+      File  : File_Type;
+      Into  : Font_Data_Access;
+      Chunk : Stream_Element_Array (1 .. 65_536);
+      Last  : Stream_Element_Offset;
+      Pos   : Natural := 0;
+      Size  : Natural;
+      N     : Natural;
+   begin
+      Open (File, In_File, Path);
+      Size := Natural (Stream_IO.Count'Min (Stream_IO.Size (File), Stream_IO.Count (Natural'Last)));
+      if From >= Size then
+         Close (File);
+         return null;
+      end if;
+      N := Natural'Min (Count, Size - From);
+      if N > Max_File then
+         Close (File);
+         return null;
+      end if;
+      Into := new Font_Data (0 .. N - 1);
+      Set_Index (File, Positive_Count (From + 1));
+      while Pos < N loop
+         Read (File, Chunk (1 .. Stream_Element_Offset (Natural'Min (Chunk'Length, N - Pos))), Last);
+         exit when Last < 1;
+         Into (Pos .. Pos + Natural (Last) - 1) := Font_Data (Chunk (1 .. Last));
+         Pos := Pos + Natural (Last);
+      end loop;
+      Close (File);
+      if Pos < N then
+         Free (Into);
+      end if;
+      return Into;
+   exception
+      when others =>
+         if Is_Open (File) then
+            Close (File);
+         end if;
+         Free (Into);
+         return null;
+   end Load;
+
+   --  The offset and length of a table of the face that starts at Base.
+   procedure Find_Table (F : Face; Base : Natural; Tag : String; Offset, Length : out Natural) is
+      Count : constant Natural := Natural'Min (U16 (F, Base + 4), 512);
+   begin
+      Offset := 0;
+      Length := 0;
+      if Tag'Length /= 4 then
+         return;
+      end if;
+      for I in 0 .. Count - 1 loop
+         declare
+            R : constant Natural := Base + 12 + 16 * I;
+         begin
+            exit when not Has (F, R, 16);
+            if U8 (F, R) = Character'Pos (Tag (Tag'First))
+              and then U8 (F, R + 1) = Character'Pos (Tag (Tag'First + 1))
+              and then U8 (F, R + 2) = Character'Pos (Tag (Tag'First + 2))
+              and then U8 (F, R + 3) = Character'Pos (Tag (Tag'First + 3))
+            then
+               Offset := U32 (F, R + 8);
+               Length := U32 (F, R + 12);
+               return;
+            end if;
+         end;
+      end loop;
+   end Find_Table;
+
+   function Table (F : Face; Tag : String) return Natural is
+      Offset, Length : Natural;
+   begin
+      Find_Table (F, F.Base, Tag, Offset, Length);
+      return (if Length = 0 then 0 else Offset);
+   end Table;
+
+   --  Where the Index'th face of a file starts, or Natural'Last when it has
+   --  no such face.
+   function Face_Base (F : Face; Index : Natural) return Natural is
+   begin
+      if U8 (F, 0) = Character'Pos ('t') and then U8 (F, 1) = Character'Pos ('t')
+        and then U8 (F, 2) = Character'Pos ('c')
+        and then U8 (F, 3) = Character'Pos ('f')
+      then
+         return (if Index < U32 (F, 8) then U32 (F, 12 + 4 * Index) else Natural'Last);
+      end if;
+      return (if Index = 0 then 0 else Natural'Last);
+   end Face_Base;
+
+   ---------------------------------------------------------------------------
+   --  Character maps
+   ---------------------------------------------------------------------------
+
+   --  Choose the character map's subtable: Unicode full repertoire, then
+   --  Unicode BMP, then a symbol map, then Macintosh Roman.
+   procedure Choose_Map (F : in out Face; Cmap : Natural) is
+      Count : constant Natural := Natural'Min (U16 (F, Cmap + 2), 256);
+      Best  : Natural := Natural'Last;
+   begin
+      F.Cmap_Sub := 0;
+      F.Cmap_Format := 0;
+      F.Symbol := False;
+      for I in 0 .. Count - 1 loop
+         declare
+            R        : constant Natural := Cmap + 4 + 8 * I;
+            Platform : constant Natural := U16 (F, R);
+            Encoding : constant Natural := U16 (F, R + 2);
+            Sub      : constant Natural := Cmap + U32 (F, R + 4);
+            Format   : constant Natural := U16 (F, Sub);
+            Unicode  : constant Boolean := Platform = 0 or else (Platform = 3 and then Encoding in 1 | 10);
+            Score    : Natural := Natural'Last;
+         begin
+            if Format = 12 and then Unicode then
+               Score := 1;
+            elsif Format in 4 | 6 and then Unicode then
+               Score := 2;
+            elsif Format in 0 | 4 | 6 | 12 and then Platform = 3 and then Encoding = 0 then
+               Score := 3;
+            elsif Format in 0 | 6 and then Platform = 1 and then Encoding = 0 then
+               Score := 4;
+            end if;
+            if Score < Best then
+               Best := Score;
+               F.Cmap_Sub := Sub;
+               F.Cmap_Format := Format;
+               F.Symbol := Score = 3;
+            end if;
+         end;
+      end loop;
+   end Choose_Map;
+
+   function Map_Lookup (F : Face; Code : Natural) return Natural is
+      Sub : constant Natural := F.Cmap_Sub;
+   begin
+      case F.Cmap_Format is
+         when 0 =>
+            return (if Code < 256 then U8 (F, Sub + 6 + Code) else 0);
+         when 4 =>
+            if Code > 65_535 then
+               return 0;
+            end if;
+            declare
+               Seg_X2 : constant Natural := U16 (F, Sub + 6);
+               Ends   : constant Natural := Sub + 14;
+               Starts : constant Natural := Ends + Seg_X2 + 2;
+               Deltas : constant Natural := Starts + Seg_X2;
+               Ranges : constant Natural := Deltas + Seg_X2;
+               Low    : Integer := 0;
+               High   : Integer := Seg_X2 / 2 - 1;
+            begin
+               while Low < High loop
+                  declare
+                     Mid : constant Integer := (Low + High) / 2;
+                  begin
+                     if U16 (F, Ends + 2 * Mid) < Code then
+                        Low := Mid + 1;
+                     else
+                        High := Mid;
+                     end if;
+                  end;
+               end loop;
+               if Low > High or else U16 (F, Ends + 2 * Low) < Code or else U16 (F, Starts + 2 * Low) > Code then
+                  return 0;
+               end if;
+               declare
+                  Start  : constant Natural := U16 (F, Starts + 2 * Low);
+                  Delta_V : constant Natural := U16 (F, Deltas + 2 * Low);
+                  Range_Offset : constant Natural := U16 (F, Ranges + 2 * Low);
+                  G : Natural;
+               begin
+                  if Range_Offset = 0 then
+                     return (Code + Delta_V) mod 65_536;
+                  end if;
+                  G := U16 (F, Ranges + 2 * Low + Range_Offset + 2 * (Code - Start));
+                  return (if G = 0 then 0 else (G + Delta_V) mod 65_536);
+               end;
+            end;
+         when 6 =>
+            declare
+               First : constant Natural := U16 (F, Sub + 6);
+               Count : constant Natural := U16 (F, Sub + 8);
+            begin
+               return (if Code >= First and then Code - First < Count then U16 (F, Sub + 10 + 2 * (Code - First))
+                       else 0);
+            end;
+         when 12 =>
+            declare
+               Groups : constant Natural := Natural'Min (U32 (F, Sub + 12), 1_000_000);
+               Low    : Integer := 0;
+               High   : Integer := Groups - 1;
+            begin
+               while Low <= High loop
+                  declare
+                     Mid   : constant Integer := (Low + High) / 2;
+                     R     : constant Natural := Sub + 16 + 12 * Mid;
+                     Start : constant Natural := U32 (F, R);
+                     Stop  : constant Natural := U32 (F, R + 4);
+                  begin
+                     if Code < Start then
+                        High := Mid - 1;
+                     elsif Code > Stop then
+                        Low := Mid + 1;
+                     else
+                        return U32 (F, R + 8) + (Code - Start);
+                     end if;
+                  end;
+               end loop;
+               return 0;
+            end;
+         when others =>
+            return 0;
+      end case;
+   end Map_Lookup;
+
+   function Glyph_Of (F : Face; Code : Natural) return Natural is
+      G : Natural;
+   begin
+      if not F.Is_Open or else Code > 16#10_FFFF# then
+         return 0;
+      end if;
+      G := Map_Lookup (F, Code);
+      if G = 0 and then F.Symbol and then Code < 256 then
+         G := Map_Lookup (F, Code + 16#F000#);
+      end if;
+      return (if G < F.Glyphs then G else 0);
+   exception
+      when others =>
+         return 0;
+   end Glyph_Of;
+
+   ---------------------------------------------------------------------------
+   --  Faces
+   ---------------------------------------------------------------------------
+
+   procedure Open (F : in out Face; Ref : Face_Ref; Ok : out Boolean) is
+      Offset, Length : Natural;
+   begin
+      Ok := False;
+      Finalize (F);
+      F.Data := Load (To_String (Ref.Path), 0, Max_File);
+      F.Origin := 0;
+      if F.Data = null then
+         return;
+      end if;
+      F.Base := Face_Base (F, Ref.Index);
+      if F.Base = Natural'Last then
+         return;
+      end if;
+      declare
+         Head : constant Natural := Table (F, "head");
+         Maxp : constant Natural := Table (F, "maxp");
+         Hhea : constant Natural := Table (F, "hhea");
+         Cmap : constant Natural := Table (F, "cmap");
+         Units : constant Natural := U16 (F, Head + 18);
+      begin
+         if Head = 0 or else Maxp = 0 or else Hhea = 0 or else Cmap = 0 or else Units not in 16 .. 16_384 then
+            return;
+         end if;
+         F.Upem := Units;
+         F.Glyphs := U16 (F, Maxp + 4);
+         F.H_Metrics := U16 (F, Hhea + 34);
+         F.Hmtx := Table (F, "hmtx");
+         F.Long_Loca := I16 (F, Head + 50) = 1;
+         Choose_Map (F, Cmap);
+      end;
+      F.Loca := Table (F, "loca");
+      Find_Table (F, F.Base, "glyf", Offset, Length);
+      if F.Loca > 0 and then Length > 0 then
+         F.Glyf := Offset;
+         F.Glyf_Length := Length;
+      end if;
+      if F.Glyf = 0 then
+         CFF.Parse (F);
+      end if;
+      if F.Glyf = 0 and then not F.CFF.Present then
+         return;
+      end if;
+      F.Gpos := Table (F, "GPOS");
+      F.Kern := Table (F, "kern");
+      F.Is_Open := True;
+      Ok := True;
+   exception
+      when others =>
+         Finalize (F);
+         Ok := False;
+   end Open;
+
+   function Units_Per_Em (F : Face) return Positive is (F.Upem);
+
+   function Glyph_Count (F : Face) return Natural is (F.Glyphs);
+
+   function Advance (F : Face; Glyph : Natural) return Natural is
+   begin
+      if not F.Is_Open or else F.H_Metrics = 0 or else F.Hmtx = 0 or else Glyph >= F.Glyphs then
+         return 0;
+      end if;
+      return U16 (F, F.Hmtx + 4 * Natural'Min (Glyph, F.H_Metrics - 1));
+   end Advance;
+
+   --  Where a glyph's glyf data lies.
+   function Glyph_Data_Range (F : Face; Glyph : Natural; First, Last : out Natural) return Boolean is
+      Start, Stop : Natural;
+   begin
+      First := 0;
+      Last := 0;
+      if Glyph >= F.Glyphs or else F.Glyf = 0 then
+         return False;
+      end if;
+      if F.Long_Loca then
+         Start := U32 (F, F.Loca + 4 * Glyph);
+         Stop := U32 (F, F.Loca + 4 * Glyph + 4);
+      else
+         Start := 2 * U16 (F, F.Loca + 2 * Glyph);
+         Stop := 2 * U16 (F, F.Loca + 2 * Glyph + 2);
+      end if;
+      if Start > Stop or else Stop > F.Glyf_Length then
+         return False;
+      end if;
+      First := F.Glyf + Start;
+      Last := F.Glyf + Stop;
+      return True;
+   end Glyph_Data_Range;
 
    ---------------------------------------------------------------------------
    --  The catalogue of installed faces
@@ -19,6 +370,7 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    type Face_Info is record
       Path   : Unbounded_String;
+      Index  : Natural := 0;
       --  Its family names, folded (lower case, no blanks), each between
       --  bars: "|dejavusans|dejavusanscondensed|".
       Names  : Unbounded_String;
@@ -28,10 +380,17 @@ package body Imagelib.Codecs.SVG.Fonts is
    end record;
 
    package Info_Vectors is new Ada.Containers.Vectors (Positive, Face_Info);
+   package Ref_Maps is new Ada.Containers.Indefinite_Hashed_Maps (String, Face_Ref, Ada.Strings.Hash, "=");
 
-   --  How many directory entries the scan visits, and how deep.
-   Max_Entries : constant := 50_000;
-   Max_Depth   : constant := 8;
+   --  How many directory entries the scan visits, and how deep; how many
+   --  faces of a collection it reads.
+   Max_Entries     : constant := 50_000;
+   Max_Depth       : constant := 8;
+   Max_Collection  : constant := 64;
+   --  How many faces a fallback search reads the character maps of.
+   Max_Map_Reads   : constant := 400;
+   --  The most fallback answers remembered.
+   Max_Remembered  : constant := 4_096;
 
    --  A family name folded as fontconfig compares them.
    function Fold (Name : String) return String is
@@ -66,15 +425,31 @@ package body Imagelib.Codecs.SVG.Fonts is
       return (if Weight > Target then Weight - Target else 1_000 + Target - Weight);
    end Weight_Key;
 
+   --  How well a face meets a style: lower is better.
+   function Style_Score (F : Face_Info; Weight : Positive; Italic : Boolean) return Natural is
+      Style_Key : constant Natural :=
+        (if Italic then
+           (case F.Style is when Slant_Italic => 0, when Slant_Oblique => 1, when Slant_Upright => 2)
+         else
+           (case F.Style is when Slant_Upright => 0, when Slant_Oblique => 1, when Slant_Italic => 2));
+   begin
+      return abs (F.Width - 5) * 100_000 + Style_Key * 10_000 + Weight_Key (Weight, F.Weight);
+   end Style_Score;
+
    protected Catalogue is
       --  Must_Scan True for the one caller that scans; others wait for it.
       entry Claim (Must_Scan : out Boolean);
       procedure Publish (Faces : Info_Vectors.Vector);
-      function Pick (Family : String; Weight : Positive; Italic : Boolean) return String;
+      function Pick (Family : String; Weight : Positive; Italic : Boolean) return Face_Ref;
+      function Count return Natural;
+      function Item (I : Positive) return Face_Info;
+      function Recall (Key : String) return Face_Ref;
+      procedure Remember (Key : String; Ref : Face_Ref);
    private
       Busy  : Boolean := False;
       Done  : Boolean := False;
       List  : Info_Vectors.Vector;
+      Known : Ref_Maps.Map;
    end Catalogue;
 
    protected body Catalogue is
@@ -92,7 +467,7 @@ package body Imagelib.Codecs.SVG.Fonts is
          Busy := False;
       end Publish;
 
-      function Pick (Family : String; Weight : Positive; Italic : Boolean) return String is
+      function Pick (Family : String; Weight : Positive; Italic : Boolean) return Face_Ref is
          Key  : constant String := "|" & Family & "|";
          Best : Natural := 0;
          Best_Score : Natural := Natural'Last;
@@ -103,13 +478,7 @@ package body Imagelib.Codecs.SVG.Fonts is
             begin
                if Ada.Strings.Fixed.Index (To_String (F.Names), Key) > 0 then
                   declare
-                     Style_Key : constant Natural :=
-                       (if Italic then
-                          (case F.Style is when Slant_Italic => 0, when Slant_Oblique => 1, when Slant_Upright => 2)
-                        else
-                          (case F.Style is when Slant_Upright => 0, when Slant_Oblique => 1, when Slant_Italic => 2));
-                     Score : constant Natural :=
-                       abs (F.Width - 5) * 100_000 + Style_Key * 10_000 + Weight_Key (Weight, F.Weight);
+                     Score : constant Natural := Style_Score (F, Weight, Italic);
                   begin
                      if Score < Best_Score then
                         Best := I;
@@ -119,193 +488,162 @@ package body Imagelib.Codecs.SVG.Fonts is
                end if;
             end;
          end loop;
-         return (if Best = 0 then "" else To_String (List (Best).Path));
+         return (if Best = 0 then No_Face else (List (Best).Path, List (Best).Index));
       end Pick;
+
+      function Count return Natural is (Natural (List.Length));
+
+      function Item (I : Positive) return Face_Info is (List (I));
+
+      function Recall (Key : String) return Face_Ref is
+        (if Known.Contains (Key) then Known.Element (Key) else (Null_Unbounded_String, Natural'Last));
+
+      procedure Remember (Key : String; Ref : Face_Ref) is
+      begin
+         if Natural (Known.Length) < Max_Remembered then
+            Known.Include (Key, Ref);
+         end if;
+      end Remember;
 
    end Catalogue;
 
-   --  Read what the catalogue needs of one font file: its names, weight,
-   --  width and slant, from the first face of a collection with glyf
-   --  outlines.
-   procedure Read_Face (Path : String; Faces : in out Info_Vectors.Vector) is
-      use Ada.Streams;
-      use Ada.Streams.Stream_IO;
-
-      File : File_Type;
-      Size : Natural;
-
-      Bad : exception;
-
-      function Bytes (Offset, Count : Natural) return Stream_Element_Array is
-         Result : Stream_Element_Array (1 .. Stream_Element_Offset (Count));
-         Last   : Stream_Element_Offset;
-      begin
-         if Offset > Size or else Count > Size - Offset then
-            raise Bad;
-         end if;
-         Set_Index (File, Positive_Count (Offset + 1));
-         Read (File, Result, Last);
-         if Last /= Result'Last then
-            raise Bad;
-         end if;
-         return Result;
-      end Bytes;
-
-      function U16 (B : Stream_Element_Array; At_Offset : Natural) return Natural is
-        (Natural (B (B'First + Stream_Element_Offset (At_Offset))) * 256
-         + Natural (B (B'First + Stream_Element_Offset (At_Offset) + 1)));
-
-      function U32 (B : Stream_Element_Array; At_Offset : Natural) return Natural is
-         V : constant Long_Long_Integer :=
-           Long_Long_Integer (U16 (B, At_Offset)) * 65_536 + Long_Long_Integer (U16 (B, At_Offset + 2));
-      begin
-         if V > Long_Long_Integer (Natural'Last) then
-            raise Bad;
-         end if;
-         return Natural (V);
-      end U32;
-
-      Info : Face_Info;
-      Base : Natural := 0;
-      Name_At, Name_Length, OS2_At, OS2_Length, Head_At : Natural := 0;
-      Has_Glyf : Boolean := False;
+   --  Part of a file, as a face whose bytes start at the part's offset.
+   procedure Read_Part (Into : in out Face; Path : String; From, Count : Natural) is
    begin
-      Open (File, In_File, Path);
-      begin
-         Size := Natural (Ada.Streams.Stream_IO.Size (File));
+      Free (Into.Data);
+      Into.Data := Load (Path, From, Count);
+      Into.Origin := From;
+   end Read_Part;
+
+   --  Read what the catalogue needs of each face of a font file with
+   --  outlines: its names, weight, width and slant.
+   procedure Read_Faces (Path : String; Faces : in out Info_Vectors.Vector) is
+      type Tags is array (Positive range <>) of String (1 .. 4);
+      Header : Face;
+      Faces_In : Natural := 1;
+   begin
+      Read_Part (Header, Path, 0, 16);
+      if U8 (Header, 0) = Character'Pos ('t') and then U8 (Header, 1) = Character'Pos ('t')
+        and then U8 (Header, 2) = Character'Pos ('c') and then U8 (Header, 3) = Character'Pos ('f')
+      then
+         Faces_In := Natural'Min (U32 (Header, 8), Max_Collection);
+         Read_Part (Header, Path, 0, 12 + 4 * Faces_In);
+      end if;
+      for Index in 0 .. Faces_In - 1 loop
          declare
-            Header : constant Stream_Element_Array := Bytes (0, 12);
+            Base    : constant Natural := Face_Base (Header, Index);
+            Dir     : Face;
+            Part    : Face;
+            Info    : Face_Info;
+            Name_At, Name_Length, OS2_At, OS2_Length, Head_At, Unused : Natural;
+            Outlines : Boolean := False;
          begin
-            if Character'Val (Header (1)) = 't' and then Character'Val (Header (2)) = 't'
-              and then Character'Val (Header (3)) = 'c' and then Character'Val (Header (4)) = 'f'
-            then
-               Base := U32 (Bytes (12, 4), 0);
-            end if;
-         end;
-         declare
-            Count : constant Natural := U16 (Bytes (Base + 4, 2), 0);
-            Dir   : constant Stream_Element_Array := Bytes (Base + 12, 16 * Natural'Min (Count, 256));
-         begin
-            for I in 0 .. Natural'Min (Count, 256) - 1 loop
+            exit when Base = Natural'Last;
+            Read_Part (Dir, Path, Base, 12);
+            Read_Part (Dir, Path, Base, 12 + 16 * Natural'Min (U16 (Dir, Base + 4), 512));
+            Find_Table (Dir, Base, "name", Name_At, Name_Length);
+            Find_Table (Dir, Base, "OS/2", OS2_At, OS2_Length);
+            Find_Table (Dir, Base, "head", Head_At, Unused);
+            for Tag of Tags'["glyf", "CFF ", "CFF2"] loop
                declare
-                  Tag : constant String :=
-                    [Character'Val (Dir (Dir'First + Stream_Element_Offset (16 * I))),
-                     Character'Val (Dir (Dir'First + Stream_Element_Offset (16 * I + 1))),
-                     Character'Val (Dir (Dir'First + Stream_Element_Offset (16 * I + 2))),
-                     Character'Val (Dir (Dir'First + Stream_Element_Offset (16 * I + 3)))];
-                  Offset : constant Natural := U32 (Dir, 16 * I + 8);
-                  Length : constant Natural := U32 (Dir, 16 * I + 12);
+                  At_Offset, Length : Natural;
                begin
-                  if Tag = "name" then
-                     Name_At := Offset;
-                     Name_Length := Length;
-                  elsif Tag = "OS/2" then
-                     OS2_At := Offset;
-                     OS2_Length := Length;
-                  elsif Tag = "head" then
-                     Head_At := Offset;
-                  elsif Tag = "glyf" then
-                     Has_Glyf := True;
-                  end if;
+                  Find_Table (Dir, Base, Tag, At_Offset, Length);
+                  Outlines := Outlines or else Length > 0;
                end;
             end loop;
-         end;
-         if not Has_Glyf or else Name_At = 0 then
-            Close (File);
-            return;
-         end if;
-         --  The family names (1) and typographic family names (16).
-         declare
-            Table : constant Stream_Element_Array := Bytes (Name_At, Natural'Min (Name_Length, 262_144));
-            Count : constant Natural := U16 (Table, 2);
-            Store : constant Natural := U16 (Table, 4);
-         begin
-            Append (Info.Names, "|");
-            for I in 0 .. Count - 1 loop
-               exit when 6 + 12 * I + 12 > Table'Length;
+            if Outlines and then Name_Length > 0 then
+               --  The family names (1) and typographic family names (16).
+               Read_Part (Part, Path, Name_At, Natural'Min (Name_Length, 262_144));
                declare
-                  R        : constant Natural := 6 + 12 * I;
-                  Platform : constant Natural := U16 (Table, R);
-                  Encoding : constant Natural := U16 (Table, R + 2);
-                  Id       : constant Natural := U16 (Table, R + 6);
-                  Length   : constant Natural := U16 (Table, R + 8);
-                  At_Text  : constant Natural := Store + U16 (Table, R + 10);
-                  Wide     : constant Boolean := Platform = 0 or else (Platform = 3 and then Encoding in 0 | 1 | 10);
-                  Name     : Unbounded_String;
+                  Count : constant Natural := U16 (Part, Name_At + 2);
+                  Store : constant Natural := Name_At + U16 (Part, Name_At + 4);
                begin
-                  if Id in 1 | 16 and then (Wide or else (Platform = 1 and then Encoding = 0))
-                    and then At_Text + Length <= Table'Length
-                  then
-                     if Wide then
-                        for K in 0 .. Length / 2 - 1 loop
-                           declare
-                              C : constant Natural := U16 (Table, At_Text + 2 * K);
-                           begin
-                              Append (Name, (if C < 128 then Character'Val (C) else '?'));
-                           end;
-                        end loop;
-                     else
-                        for K in 0 .. Length - 1 loop
-                           declare
-                              C : constant Natural :=
-                                Natural (Table (Table'First + Stream_Element_Offset (At_Text + K)));
-                           begin
-                              Append (Name, (if C < 128 then Character'Val (C) else '?'));
-                           end;
-                        end loop;
-                     end if;
+                  Append (Info.Names, "|");
+                  for I in 0 .. Natural'Min (Count, 4_096) - 1 loop
                      declare
-                        Key : constant String := Fold (To_String (Name));
+                        R        : constant Natural := Name_At + 6 + 12 * I;
+                        Platform : constant Natural := U16 (Part, R);
+                        Encoding : constant Natural := U16 (Part, R + 2);
+                        Id       : constant Natural := U16 (Part, R + 6);
+                        Length   : constant Natural := U16 (Part, R + 8);
+                        At_Text  : constant Natural := Store + U16 (Part, R + 10);
+                        Wide     : constant Boolean :=
+                          Platform = 0 or else (Platform = 3 and then Encoding in 0 | 1 | 10);
+                        Name     : Unbounded_String;
                      begin
-                        if Key'Length > 0 and then Index (Info.Names, "|" & Key & "|") = 0 then
-                           Append (Info.Names, Key & "|");
+                        exit when not Has (Part, R, 12);
+                        if Id in 1 | 16 and then (Wide or else (Platform = 1 and then Encoding = 0))
+                          and then Has (Part, At_Text, Length)
+                        then
+                           if Wide then
+                              for K in 0 .. Length / 2 - 1 loop
+                                 declare
+                                    C : constant Natural := U16 (Part, At_Text + 2 * K);
+                                 begin
+                                    Append (Name, (if C < 128 then Character'Val (C) else '?'));
+                                 end;
+                              end loop;
+                           else
+                              for K in 0 .. Length - 1 loop
+                                 declare
+                                    C : constant Natural := U8 (Part, At_Text + K);
+                                 begin
+                                    Append (Name, (if C < 128 then Character'Val (C) else '?'));
+                                 end;
+                              end loop;
+                           end if;
+                           declare
+                              Key : constant String := Fold (To_String (Name));
+                           begin
+                              if Key'Length > 0
+                                and then Ada.Strings.Unbounded.Index (Info.Names, "|" & Key & "|") = 0
+                              then
+                                 Append (Info.Names, Key & "|");
+                              end if;
+                           end;
                         end if;
                      end;
-                  end if;
+                  end loop;
                end;
-            end loop;
-         end;
-         if OS2_At > 0 and then OS2_Length >= 64 then
-            declare
-               OS2 : constant Stream_Element_Array := Bytes (OS2_At, 64);
-               Selection : constant Natural := U16 (OS2, 62);
-            begin
-               Info.Weight := Natural'Max (1, Natural'Min (1_000, U16 (OS2, 4)));
-               Info.Width := Natural'Max (1, Natural'Min (9, U16 (OS2, 6)));
-               if Selection mod 2 = 1 then
-                  Info.Style := Slant_Italic;
-               elsif (Selection / 512) mod 2 = 1 then
-                  Info.Style := Slant_Oblique;
+               if OS2_Length >= 64 then
+                  Read_Part (Part, Path, OS2_At, 64);
+                  declare
+                     Selection : constant Natural := U16 (Part, OS2_At + 62);
+                  begin
+                     Info.Weight := Natural'Max (1, Natural'Min (1_000, U16 (Part, OS2_At + 4)));
+                     Info.Width := Natural'Max (1, Natural'Min (9, U16 (Part, OS2_At + 6)));
+                     if Selection mod 2 = 1 then
+                        Info.Style := Slant_Italic;
+                     elsif (Selection / 512) mod 2 = 1 then
+                        Info.Style := Slant_Oblique;
+                     end if;
+                  end;
+               elsif Head_At > 0 then
+                  Read_Part (Part, Path, Head_At, 54);
+                  declare
+                     Mac_Style : constant Natural := U16 (Part, Head_At + 44);
+                  begin
+                     if Mac_Style mod 2 = 1 then
+                        Info.Weight := 700;
+                     end if;
+                     if (Mac_Style / 2) mod 2 = 1 then
+                        Info.Style := Slant_Italic;
+                     end if;
+                  end;
                end if;
-            end;
-         elsif Head_At > 0 then
-            declare
-               Mac_Style : constant Natural := U16 (Bytes (Head_At + 44, 2), 0);
-            begin
-               if Mac_Style mod 2 = 1 then
-                  Info.Weight := 700;
+               if Length (Info.Names) > 1 then
+                  Info.Path := To_Unbounded_String (Path);
+                  Info.Index := Index;
+                  Faces.Append (Info);
                end if;
-               if (Mac_Style / 2) mod 2 = 1 then
-                  Info.Style := Slant_Italic;
-               end if;
-            end;
-         end if;
-         Close (File);
-      exception
-         when others =>
-            if Is_Open (File) then
-               Close (File);
             end if;
-            return;
-      end;
-      if Length (Info.Names) > 1 then
-         Info.Path := To_Unbounded_String (Path);
-         Faces.Append (Info);
-      end if;
+         end;
+      end loop;
    exception
       when others =>
          null;
-   end Read_Face;
+   end Read_Faces;
 
    --  Scan the font directories.
    procedure Scan (Faces : in out Info_Vectors.Vector) is
@@ -344,7 +682,7 @@ package body Imagelib.Codecs.SVG.Fonts is
                      Walk (Full_Name (Item), Depth + 1);
                   end if;
                elsif Is_Font (Name) then
-                  Read_Face (Full_Name (Item), Faces);
+                  Read_Faces (Full_Name (Item), Faces);
                end if;
             end;
          end loop;
@@ -357,14 +695,14 @@ package body Imagelib.Codecs.SVG.Fonts is
       Home : constant String := Value ("HOME");
       Data : constant String := Value ("XDG_DATA_HOME");
    begin
+      --  The user's fonts where fontconfig looks for them.
       if Data /= "" then
          Walk (Data & "/fonts", 0);
+      elsif Home /= "" then
+         Walk (Home & "/.local/share/fonts", 0);
       end if;
       if Home /= "" then
          Walk (Home & "/.fonts", 0);
-         if Data /= Home & "/.local/share" then
-            Walk (Home & "/.local/share/fonts", 0);
-         end if;
          Walk (Home & "/Library/Fonts", 0);
       end if;
       Walk ("/usr/share/fonts", 0);
@@ -440,31 +778,51 @@ package body Imagelib.Codecs.SVG.Fonts is
       return Key & "|";
    end Candidates;
 
-   --  The first face of a name list that is installed.
-   function First_Of (List : String; Weight : Positive; Italic : Boolean) return String is
+   --  Call Each for every face a name list names, in order, the best of
+   --  each family for the style; stop when it says so.
+   procedure For_Each_Of
+     (List : String; Weight : Positive; Italic : Boolean; Each : not null access procedure (Ref : Face_Ref;
+                                                                                            Stop : out Boolean))
+   is
       Start : Positive := List'First;
+      Stop  : Boolean := False;
    begin
       for I in List'Range loop
          if List (I) = '|' then
             if I > Start then
                declare
-                  Path : constant String := Catalogue.Pick (List (Start .. I - 1), Weight, Italic);
+                  Ref : constant Face_Ref := Catalogue.Pick (List (Start .. I - 1), Weight, Italic);
                begin
-                  if Path /= "" then
-                     return Path;
+                  if Ref /= No_Face then
+                     Each (Ref, Stop);
+                     exit when Stop;
                   end if;
                end;
             end if;
             Start := I + 1;
          end if;
       end loop;
-      return "";
+   end For_Each_Of;
+
+   --  The first face of a name list that is installed.
+   function First_Of (List : String; Weight : Positive; Italic : Boolean) return Face_Ref is
+      Found : Face_Ref := No_Face;
+
+      procedure Take (Ref : Face_Ref; Stop : out Boolean) is
+      begin
+         Found := Ref;
+         Stop := True;
+      end Take;
+   begin
+      For_Each_Of (List, Weight, Italic, Take'Access);
+      return Found;
    end First_Of;
 
-   function Find (Families : String; Weight : Positive; Italic : Boolean) return String is
-      First : Positive := Families'First;
+   --  The names of a family list, each as Candidates expands it.
+   function Expanded (Families : String) return String is
+      Result : Unbounded_String;
+      First  : Positive := Families'First;
    begin
-      Ensure_Scanned;
       while First <= Families'Last loop
          declare
             Comma : Natural := Ada.Strings.Fixed.Index (Families (First .. Families'Last), ",");
@@ -481,105 +839,183 @@ package body Imagelib.Codecs.SVG.Fonts is
                      Name (Name'First + 1 .. Name'Last - 1) else Name);
             begin
                if Bare'Length > 0 then
-                  declare
-                     Path : constant String := First_Of (Candidates (Bare), Weight, Italic);
-                  begin
-                     if Path /= "" then
-                        return Path;
-                     end if;
-                  end;
+                  Append (Result, Candidates (Bare));
                end if;
             end;
             First := Comma + 1;
          end;
       end loop;
+      return To_String (Result);
+   end Expanded;
+
+   function Find (Families : String; Weight : Positive; Italic : Boolean) return Face_Ref is
+      Found : Face_Ref;
+   begin
+      Ensure_Scanned;
+      Found := First_Of (Expanded (Families), Weight, Italic);
       --  Unknown families, as fontconfig has them: the default sans-serif.
-      return First_Of (Sans, Weight, Italic);
+      return (if Found /= No_Face then Found else First_Of (Sans, Weight, Italic));
+   exception
+      when others =>
+         return No_Face;
    end Find;
 
-   ---------------------------------------------------------------------------
-   --  Faces
-   ---------------------------------------------------------------------------
-
-   function U16 (F : Face; Offset : Natural) return Natural is
-     (if TF.Has_Bytes (F.Font, Offset, 2) then TF.U16 (F.Font, Offset) else 0);
-
-   function I16 (F : Face; Offset : Natural) return Integer is
-     (if TF.Has_Bytes (F.Font, Offset, 2) then TF.I16 (F.Font, Offset) else 0);
-
-   function U32 (F : Face; Offset : Natural) return Natural is
-     (if U16 (F, Offset) >= 32_768 then 0 else U16 (F, Offset) * 65_536 + U16 (F, Offset + 2));
-
-   procedure Open (F : in out Face; Path : String; Ok : out Boolean) is
-      use type TF.Load_Result;
+   --  The fonts made for a character's script, as fontconfig's
+   --  configuration prefers them.
+   function Script_Fonts (Code : Natural) return String is
    begin
-      Ok := False;
-      F.Is_Open := False;
-      if TF.Load (F.Font, Path) /= TF.Loaded then
-         return;
+      case Code is
+         when 16#0600# .. 16#06FF# | 16#0750# .. 16#077F# | 16#0870# .. 16#08FF# | 16#FB50# .. 16#FDFF#
+            | 16#FE70# .. 16#FEFF# =>
+            return "notosansarabic|notonaskharabic|notosansarabicui|notonaskharabicui|notokufiarabic|dejavusans|"
+              & "kacstone|kacstbook|amiri|scheherazade|freeserif|";
+         when 16#0590# .. 16#05FF# | 16#FB1D# .. 16#FB4F# =>
+            return "notosanshebrew|notoserifhebrew|dejavusans|freesans|culmus|";
+         when 16#0900# .. 16#097F# =>
+            return "notosansdevanagari|lohitdevanagari|freesans|";
+         when 16#0E00# .. 16#0E7F# =>
+            return "notosansthai|notosansthaiui|tlwgtypist|freeserif|";
+         when 16#1100# .. 16#11FF# | 16#2E80# .. 16#9FFF# | 16#A960# .. 16#A97F# | 16#AC00# .. 16#D7FF#
+            | 16#F900# .. 16#FAFF# | 16#FE30# .. 16#FE4F# | 16#FF00# .. 16#FFEF# | 16#20000# .. 16#3FFFF# =>
+            return "notosanscjksc|notosanscjkjp|notosanscjktc|notosanscjkkr|notosanscjkhk|notosanscjk|"
+              & "sourcehansans|droidsansfallback|wenquanyizenhei|wenquanyimicrohei|";
+         when others =>
+            return "dejavusans|freesans|freeserif|";
+      end case;
+   end Script_Fonts;
+
+   --  Whether a face's character map has a character, reading the map
+   --  alone.
+   function Covers (Ref : Face_Ref; Code : Natural) return Boolean is
+      Path   : constant String := To_String (Ref.Path);
+      Header : Face;
+      Dir    : Face;
+      Map    : Face;
+      Base   : Natural;
+      Cmap, Length : Natural;
+   begin
+      Read_Part (Header, Path, 0, 16);
+      if U8 (Header, 0) = Character'Pos ('t') and then U8 (Header, 1) = Character'Pos ('t') then
+         Read_Part (Header, Path, 0, 12 + 4 * Natural'Min (Ref.Index + 1, Max_Collection));
       end if;
-      F.Is_Open := True;
-      Ok := True;
-      --  Find GPOS and kern in the table directory.
-      declare
-         Base  : Natural := 0;
-         Count : Natural;
+      Base := Face_Base (Header, Ref.Index);
+      if Base = Natural'Last then
+         return False;
+      end if;
+      Read_Part (Dir, Path, Base, 12);
+      Read_Part (Dir, Path, Base, 12 + 16 * Natural'Min (U16 (Dir, Base + 4), 512));
+      Find_Table (Dir, Base, "cmap", Cmap, Length);
+      if Length = 0 then
+         return False;
+      end if;
+      Read_Part (Map, Path, Cmap, Natural'Min (Length, 16 * 1024 * 1024));
+      Choose_Map (Map, Cmap);
+      Map.Glyphs := Natural'Last;
+      Map.Is_Open := True;
+      return Glyph_Of (Map, Code) > 0;
+   exception
+      when others =>
+         return False;
+   end Covers;
+
+   function Fallback (Families : String; Weight : Positive; Italic : Boolean; Code : Natural; Nth : Positive)
+      return Face_Ref
+   is
+      Key   : constant String := Families & "|" & Weight'Image & Italic'Image & Code'Image & Nth'Image;
+      Known : constant Face_Ref := Catalogue.Recall (Key);
+      Found : Face_Ref := No_Face;
+      Seen  : Natural := 0;
+      Reads : Natural := 0;
+
+      --  Count a face that has the character; stop at the Nth.
+      procedure Try (Ref : Face_Ref; Stop : out Boolean) is
       begin
-         if TF.Has_Bytes (F.Font, 0, 16) and then TF.Byte_At (F.Font, 0) = Character'Pos ('t')
-           and then TF.Byte_At (F.Font, 1) = Character'Pos ('t') and then TF.Byte_At (F.Font, 2) = Character'Pos ('c')
-         then
-            Base := U32 (F, 12);
+         Stop := False;
+         if Reads >= Max_Map_Reads then
+            Stop := True;
+            return;
          end if;
-         Count := U16 (F, Base + 4);
-         for I in 0 .. Natural'Min (Count, 256) - 1 loop
+         Reads := Reads + 1;
+         if Covers (Ref, Code) then
+            Seen := Seen + 1;
+            if Seen = Nth then
+               Found := Ref;
+               Stop := True;
+            end if;
+         end if;
+      end Try;
+
+      Generic_List : constant String :=
+        (if Ada.Strings.Fixed.Index (Families, "monospace") > 0 then Mono
+         elsif Ada.Strings.Fixed.Index (Families, "serif") > 0
+           and then Ada.Strings.Fixed.Index (Families, "sans-serif") = 0 then Serif
+         else Sans);
+      Stop : Boolean := False;
+   begin
+      if Known.Index /= Natural'Last then
+         return Known;
+      end if;
+      Ensure_Scanned;
+      if Nth > Max_Fallbacks then
+         return No_Face;
+      end if;
+      --  The same face may come up under several names: each counts once,
+      --  as the first list it is met in has it.
+      declare
+         Tried : Ref_Maps.Map;
+
+         procedure Once (Ref : Face_Ref; Stop : out Boolean) is
+            Id : constant String := To_String (Ref.Path) & Ref.Index'Image;
+         begin
+            Stop := False;
+            if not Tried.Contains (Id) then
+               Tried.Insert (Id, Ref);
+               Try (Ref, Stop);
+            end if;
+         end Once;
+      begin
+         For_Each_Of (Expanded (Families), Weight, Italic, Once'Access);
+         if Found = No_Face and then Reads < Max_Map_Reads then
+            For_Each_Of (Generic_List & Script_Fonts (Code), Weight, Italic, Once'Access);
+         end if;
+         --  Then every face, the nearest in style first.
+         if Found = No_Face and then Reads < Max_Map_Reads then
             declare
-               R : constant Natural := Base + 12 + 16 * I;
-               Tag : constant String :=
-                 [Character'Val (TF.Byte_At (F.Font, R)), Character'Val (TF.Byte_At (F.Font, R + 1)),
-                  Character'Val (TF.Byte_At (F.Font, R + 2)), Character'Val (TF.Byte_At (F.Font, R + 3))];
+               type Entry_Score is record
+                  Score : Natural;
+                  Item  : Positive;
+               end record;
+               package Score_Vectors is new Ada.Containers.Vectors (Positive, Entry_Score);
+               function Less (L, R : Entry_Score) return Boolean is
+                 (L.Score < R.Score or else (L.Score = R.Score and then L.Item < R.Item));
+               package Sorting is new Score_Vectors.Generic_Sorting (Less);
+               Order : Score_Vectors.Vector;
             begin
-               exit when not TF.Has_Bytes (F.Font, R, 16);
-               if Tag = "GPOS" then
-                  F.Gpos := U32 (F, R + 8);
-               elsif Tag = "kern" then
-                  F.Kern := U32 (F, R + 8);
-               end if;
+               for I in 1 .. Catalogue.Count loop
+                  Order.Append (Entry_Score'(Style_Score (Catalogue.Item (I), Weight, Italic), I));
+               end loop;
+               Sorting.Sort (Order);
+               for E of Order loop
+                  declare
+                     Info : constant Face_Info := Catalogue.Item (E.Item);
+                  begin
+                     Once ((Info.Path, Info.Index), Stop);
+                     exit when Stop;
+                  end;
+               end loop;
             end;
-         end loop;
+         end if;
       end;
+      Catalogue.Remember (Key, Found);
+      return Found;
    exception
       when others =>
-         TF.Reset (F.Font);
-         F.Is_Open := False;
-         Ok := False;
-   end Open;
+         return No_Face;
+   end Fallback;
 
-   function Units_Per_Em (F : Face) return Positive is (TF.Units_Per_Em (F.Font));
-
-   function Glyph_Of (F : Face; Code : Natural) return Natural is
-      Index : Natural;
-   begin
-      if Code > TF.Codepoint'Last or else not TF.Glyph_Index_Of (F.Font, Code, Index) then
-         return 0;
-      end if;
-      return Index;
-   exception
-      when others =>
-         return 0;
-   end Glyph_Of;
-
-   function Advance (F : Face; Glyph : Natural) return Natural is
-      use type TF.Glyph_Lookup_Result;
-      G : TF.Glyph_Info;
-   begin
-      if TF.Lookup_Glyph_By_Index (F.Font, Glyph, G) = TF.Glyph_Not_Found then
-         return 0;
-      end if;
-      return G.Advance_X;
-   exception
-      when others =>
-         return 0;
-   end Advance;
+   ---------------------------------------------------------------------------
+   --  Layout tables: kerning
+   ---------------------------------------------------------------------------
 
    --  The coverage index of a glyph in a coverage table, or -1.
    function Coverage_Index (F : Face; Table : Natural; Glyph : Natural) return Integer is
@@ -745,10 +1181,10 @@ package body Imagelib.Codecs.SVG.Fonts is
                declare
                   R : constant Natural := Features + 2 + 6 * I;
                begin
-                  if TF.Has_Bytes (F.Font, R, 6) and then TF.Byte_At (F.Font, R) = Character'Pos ('k')
-                    and then TF.Byte_At (F.Font, R + 1) = Character'Pos ('e')
-                    and then TF.Byte_At (F.Font, R + 2) = Character'Pos ('r')
-                    and then TF.Byte_At (F.Font, R + 3) = Character'Pos ('n')
+                  if Has (F, R, 6) and then U8 (F, R) = Character'Pos ('k')
+                    and then U8 (F, R + 1) = Character'Pos ('e')
+                    and then U8 (F, R + 2) = Character'Pos ('r')
+                    and then U8 (F, R + 3) = Character'Pos ('n')
                   then
                      declare
                         Feature : constant Natural := Features + U16 (F, R + 4);
@@ -830,13 +1266,17 @@ package body Imagelib.Codecs.SVG.Fonts is
          return 0;
    end Kerning;
 
+   ---------------------------------------------------------------------------
+   --  Outlines
+   ---------------------------------------------------------------------------
+
    procedure Outline (F : Face; Glyph : Natural; M : Matrix; P : in out Path; Budget : in out Natural) is
 
       procedure Glyph_Outline (G : Natural; T : Matrix; Depth : Natural) is
          First, Last : Natural;
       begin
-         if Depth > 8 or else not TF.Glyph_Data_Range (F.Font, G, First, Last) or else Last <= First
-           or else not TF.Has_Bytes (F.Font, First, 10)
+         if Depth > 8 or else not Glyph_Data_Range (F, G, First, Last) or else Last <= First
+           or else not Has (F, First, 10)
          then
             return;
          end if;
@@ -869,12 +1309,12 @@ package body Imagelib.Codecs.SVG.Fonts is
                   begin
                      while I < Count loop
                         declare
-                           Flag   : constant Natural := TF.Byte_At (F.Font, Pos);
+                           Flag   : constant Natural := U8 (F, Pos);
                            Repeat : Natural := 0;
                         begin
                            Pos := Pos + 1;
                            if (Flag / 8) mod 2 = 1 then
-                              Repeat := TF.Byte_At (F.Font, Pos);
+                              Repeat := U8 (F, Pos);
                               Pos := Pos + 1;
                            end if;
                            for K in 0 .. Repeat loop
@@ -889,8 +1329,8 @@ package body Imagelib.Codecs.SVG.Fonts is
                            Flag : constant Natural := Flags (K);
                         begin
                            if (Flag / 2) mod 2 = 1 then
-                              V := V + (if (Flag / 16) mod 2 = 1 then TF.Byte_At (F.Font, Pos)
-                                        else -TF.Byte_At (F.Font, Pos));
+                              V := V + (if (Flag / 16) mod 2 = 1 then U8 (F, Pos)
+                                        else -U8 (F, Pos));
                               Pos := Pos + 1;
                            elsif (Flag / 16) mod 2 = 0 then
                               V := V + I16 (F, Pos);
@@ -906,8 +1346,8 @@ package body Imagelib.Codecs.SVG.Fonts is
                            Flag : constant Natural := Flags (K);
                         begin
                            if (Flag / 4) mod 2 = 1 then
-                              V := V + (if (Flag / 32) mod 2 = 1 then TF.Byte_At (F.Font, Pos)
-                                        else -TF.Byte_At (F.Font, Pos));
+                              V := V + (if (Flag / 32) mod 2 = 1 then U8 (F, Pos)
+                                        else -U8 (F, Pos));
                               Pos := Pos + 1;
                            elsif (Flag / 32) mod 2 = 0 then
                               V := V + I16 (F, Pos);
@@ -1036,8 +1476,8 @@ package body Imagelib.Codecs.SVG.Fonts is
                            DY := I16 (F, Pos + 2);
                            Pos := Pos + 4;
                         else
-                           DX := TF.Byte_At (F.Font, Pos);
-                           DY := TF.Byte_At (F.Font, Pos + 1);
+                           DX := U8 (F, Pos);
+                           DY := U8 (F, Pos + 1);
                            if DX >= 128 then
                               DX := DX - 256;
                            end if;
@@ -1076,7 +1516,11 @@ package body Imagelib.Codecs.SVG.Fonts is
       end Glyph_Outline;
 
    begin
-      if F.Is_Open then
+      if not F.Is_Open then
+         return;
+      elsif F.CFF.Present then
+         CFF.Outline (F, Glyph, M, P, Budget);
+      elsif F.Glyf > 0 then
          Glyph_Outline (Glyph, M, 0);
       end if;
    exception
@@ -1086,8 +1530,13 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    overriding procedure Finalize (F : in out Face) is
    begin
-      TF.Reset (F.Font);
+      Free (F.Data);
       F.Is_Open := False;
+      F.Glyf := 0;
+      F.Glyf_Length := 0;
+      F.Loca := 0;
+      F.CFF.Present := False;
+      F.Origin := 0;
    end Finalize;
 
 end Imagelib.Codecs.SVG.Fonts;

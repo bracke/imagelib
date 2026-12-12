@@ -22,14 +22,11 @@ jpeglib = "*"
 [[depends-on]]
 giflib = "*"
 
-[[depends-on]]
-textrender = "^1.0.0"
 
 [[pins]]
 zlib = { path = "../zlib" }
 jpeglib = { path = "../jpeglib" }
 giflib = { path = "../giflib" }
-textrender = { path = "../textrender" }
 
 [build-profiles]
 "*" = "development"

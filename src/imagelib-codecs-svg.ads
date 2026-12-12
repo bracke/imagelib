@@ -33,7 +33,8 @@
 --  font-weight, font-style, letter-spacing, word-spacing (which librsvg
 --  ignores), xml:space, kerning from GPOS or kern, and fill and stroke on
 --  the glyph outlines through the same paths as shapes. Fonts come from
---  Fonts (TrueType glyf faces); text with no font installed is left out.
+--  Fonts (TrueType glyf, CFF and CFF2 outlines, CID-keyed fonts included);
+--  text with no font installed is left out.
 --  No textPath (librsvg draws none), no bidi or complex shaping, no
 --  ligatures and no font fallback per character.
 --

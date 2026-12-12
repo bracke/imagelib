@@ -250,9 +250,29 @@ package body Imagelib_Suite.SVG is
          raise;
    end Test_Real_Icons;
 
+   --  The figures of the features' and text fixtures, for the record
+   --  (tests/obj/svg-fixtures.txt): started by the features, added to by text.
+   procedure Open_Fixture_Report (Fresh : Boolean) is
+      Name : constant String := "obj/svg-fixtures.txt";
+   begin
+      if Fresh or else not Ada.Directories.Exists (Name) then
+         Ada.Text_IO.Create (Report, Ada.Text_IO.Out_File, Name);
+      else
+         Ada.Text_IO.Open (Report, Ada.Text_IO.Append_File, Name);
+      end if;
+   end Open_Fixture_Report;
+
+   procedure Close_Report is
+   begin
+      if Ada.Text_IO.Is_Open (Report) then
+         Ada.Text_IO.Close (Report);
+      end if;
+   end Close_Report;
+
    procedure Test_Features (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
    begin
+      Open_Fixture_Report (Fresh => True);
       for Fixture of Features loop
          Check ("svg/" & Fixture.all, 48, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
          --  Straight alpha too, through the shared assertion: its mean
@@ -268,6 +288,11 @@ package body Imagelib_Suite.SVG is
       --  chroma upsampling differ by a few levels (as in the JPEG tests),
       --  and so does resampling it to its place.
       Check ("svg/image.svg", 48, Mean_Max => 3.0, Max_Max => 32, Gzipped => False);
+      Close_Report;
+   exception
+      when others =>
+         Close_Report;
+         raise;
    end Test_Features;
 
    procedure Test_Extent (T : in out AUnit.Test_Cases.Test_Case'Class) is
@@ -366,6 +391,7 @@ package body Imagelib_Suite.SVG is
          Words   : Unbounded_String;
          Noise   : Unbounded_String;
          Noise_Count : Natural := 1;
+         Hostile : Unbounded_String;
          type Documents is array (Positive range <>) of Unbounded_String;
       begin
          for I in 1 .. 400 loop
@@ -427,7 +453,21 @@ package body Imagelib_Suite.SVG is
             Noise_Count := Noise_Count + 1;
          end loop;
          Append (Noise, "</svg>");
-         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise] loop
+         --  The hostile test font's charstrings (endless recursion, stack
+         --  overflow, exponential subroutine fan-out, a hint mask past the
+         --  end, nonsense operators, seac of seac), many times over, and
+         --  the test font cut short inside its CFF table.
+         Append (Hostile, Head & "<text y='20' font-family='Imagelib Hostile' stroke='red'>");
+         for I in 1 .. 300 loop
+            Append (Hostile, "&#xE000;&#xE001;&#xE002;&#xE003;&#xE004;&#xE005;&#xE0F0;&#xE0F1;");
+         end loop;
+         Append (Hostile, "</text>");
+         for Percent of Name_List'[new String'("10"), new String'("50"), new String'("90")] loop
+            Append (Hostile, "<text y='30' font-family='Imagelib Truncated " & Percent.all & "'>"
+                    & "&#x6F22;&#x5B57;&#x306E;&#x30C6;&#x30B9;&#x30C8;&#x304B;&#x306A;</text>");
+         end loop;
+         Append (Hostile, "</svg>");
+         for Document of Documents'[Huge, Blurs, Results, Tiles, Words, Noise, Hostile] loop
             declare
                Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
                Img    : Imagelib.Image;
@@ -497,7 +537,7 @@ package body Imagelib_Suite.SVG is
    begin
       for Fixture of Name_List'[new String'("svg/entities.svg"), new String'("svg/filter-merge.svg"),
                                 new String'("svg/pattern.svg"), new String'("svg/markers.svg"),
-                                new String'("svg/text.svg")]
+                                new String'("svg/text.svg"), new String'("svg/text-cff-fonts.svg")]
       loop
          Truncate (Fixture.all);
       end loop;
@@ -570,7 +610,7 @@ package body Imagelib_Suite.SVG is
       Sides : constant array (1 .. 3) of Positive := [16, 48, 128];
 
       procedure Check_With (Fixture : String; Files : String; Side : Positive := 48; Real_Icon : Boolean := False) is
-         First : Positive := Files'First;
+         First : Integer := Files'First;
       begin
          for I in Files'Range loop
             if Files (I) = ' ' or else I = Files'Last then
@@ -592,8 +632,14 @@ package body Imagelib_Suite.SVG is
          end if;
       end Check_With;
    begin
+      Open_Fixture_Report (Fresh => False);
       Check_With ("text.svg", "DejaVuSans.ttf DejaVuSans-Bold.ttf DejaVuSans-Oblique.ttf");
       Check_With ("text-lists.svg", "DejaVuSansMono.ttf");
+      --  CFF outlines: the URW base 35 OpenType fonts (Helvetica's and
+      --  Times's metric clones), and the test fonts, always there: CFF2 with
+      --  blends, CID-keyed with FDSelect, seac accents.
+      Check_With ("text-cff.svg", "NimbusSans-Regular.otf NimbusRoman-Italic.otf C059-Bold.otf");
+      Check_With ("text-cff-fonts.svg", "");
       --  The generic families as fontconfig resolves them on the machine the
       --  expected image was drawn on.
       Check_With ("text-generic.svg", "NotoSans-Regular.ttf NotoSerif-Bold.ttf DejaVuSansMono-Oblique.ttf "
@@ -604,6 +650,11 @@ package body Imagelib_Suite.SVG is
          Check_With ("real/Humanity-folder-templates.svg", "DejaVuSans.ttf", Side, Real_Icon => True);
          Check_With ("real/Humanity-accessories-dictionary.svg", "NotoSerif-Regular.ttf", Side, Real_Icon => True);
       end loop;
+      Close_Report;
+   exception
+      when others =>
+         Close_Report;
+         raise;
    end Test_Text;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is

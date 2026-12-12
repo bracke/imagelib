@@ -1317,11 +1317,12 @@ package body Imagelib.Codecs.SVG.Drawing is
       --  The faces opened for this drawing, by file.
       Max_Faces  : constant := 8;
       Faces      : array (1 .. Max_Faces) of Fonts.Face;
-      Face_Paths : array (1 .. Max_Faces) of Ada.Strings.Unbounded.Unbounded_String;
+      Face_Refs  : array (1 .. Max_Faces) of Fonts.Face_Ref;
       Face_Count : Natural := 0;
       Face_Cache : Face_Maps.Map;
 
       function Find_Face (S : Styles.Style) return Natural;
+      function Open_Face (Ref : Fonts.Face_Ref) return Natural;
 
       --  The face a style's font comes from: a slot of Faces, or 0.
       function Face_For (S : Styles.Style) return Natural is
@@ -1338,29 +1339,35 @@ package body Imagelib.Codecs.SVG.Drawing is
       end Face_For;
 
       function Find_Face (S : Styles.Style) return Natural is
-         Path : constant String :=
+         Ref : constant Fonts.Face_Ref :=
            Fonts.Find (US (S.Font_Family), S.Font_Weight, Styles."/=" (S.Font_Style, Styles.Upright));
-         Ok   : Boolean;
       begin
-         if Path = "" then
+         return Open_Face (Ref);
+      end Find_Face;
+
+      --  The slot of a face, opened when it is not yet: 0 when it cannot be.
+      function Open_Face (Ref : Fonts.Face_Ref) return Natural is
+         Ok : Boolean;
+      begin
+         if Fonts."=" (Ref, Fonts.No_Face) then
             return 0;
          end if;
          for I in 1 .. Face_Count loop
-            if US (Face_Paths (I)) = Path then
+            if Fonts."=" (Face_Refs (I), Ref) then
                return I;
             end if;
          end loop;
          if Face_Count = Max_Faces then
             return 0;
          end if;
-         Fonts.Open (Faces (Face_Count + 1), Path, Ok);
+         Fonts.Open (Faces (Face_Count + 1), Ref, Ok);
          if not Ok then
             return 0;
          end if;
          Face_Count := Face_Count + 1;
-         Face_Paths (Face_Count) := Ada.Strings.Unbounded.To_Unbounded_String (Path);
+         Face_Refs (Face_Count) := Ref;
          return Face_Count;
-      end Find_Face;
+      end Open_Face;
 
       --  A glyph placed: its face and glyph, its origin on the baseline and
       --  its rotation (degrees), its size, and the style it is painted with.

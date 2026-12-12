@@ -65,7 +65,7 @@ package body Imagelib_Suite.SVG is
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Truncated'Access, "every truncated prefix of an SVG is refused, never raised");
       AUnit.Test_Cases.Registration.Register_Routine
-        (T, Test_Speed'Access, "a complex icon draws at 1024 x 1024 in well under a second");
+        (T, Test_Speed'Access, "a complex icon's draw time grows with its pixels, not faster: 1024 against 256");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Text'Access, "text in installed fonts matches librsvg (skipped without the fonts)");
       AUnit.Test_Cases.Registration.Register_Routine
@@ -572,15 +572,33 @@ package body Imagelib_Suite.SVG is
    procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
       use type Ada.Calendar.Time;
-      Img    : Imagelib.Image;
-      Status : Imagelib.Outcome;
-      Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+      Data : constant Imagelib.Byte_Array := S.Read ("svg/real/Adwaita-audio-headset.svg");
+
+      --  How long a draw at Side takes.
+      function Drawn_In (Side : Positive) return Duration is
+         Img    : Imagelib.Image;
+         Status : Imagelib.Outcome;
+         Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+      begin
+         Imagelib.Decode (Data, Img, Status, Max_Side => Side);
+         Assert (Status = Imagelib.Decoded and then Img.Width = Side, "drawn at" & Side'Image);
+         return Ada.Calendar.Clock - Start;
+      end Drawn_In;
+
+      Small : constant Duration := Drawn_In (256);
+      Large : constant Duration := Drawn_In (1024);
    begin
-      Imagelib.Decode (S.Read ("svg/real/Adwaita-audio-headset.svg"), Img, Status, Max_Side => 1024);
-      Assert (Status = Imagelib.Decoded and then Img.Width = 1024, "drawn at 1024");
-      --  Optimised it takes a few hundredths; this bound holds even for an
-      --  unoptimised build with every check on.
-      Assert (Ada.Calendar.Clock - Start < 3.0, "drawn in" & Duration'Image (Ada.Calendar.Clock - Start) & "s");
+      --  What this catches is work that grows faster than the pixels, or
+      --  runs away. The work is per pixel: 1024 x 1024 is 16 times 256 x
+      --  256's pixels and takes about 14 times as long (a few hundredths
+      --  of a second optimised, 1.2 s in the development build here, with
+      --  every check on, about 4 s on a slow CI runner). Quadratic work
+      --  would take 256 times as long, so the bound is 48 times, with half
+      --  a second for clock and allocation noise; 15 s is the bound for
+      --  runaway work on any machine.
+      Assert (Large < 48 * Small + 0.5,
+              "1024 drawn in" & Large'Image & "s, 256 in" & Small'Image & "s: more than the pixels grew");
+      Assert (Large < 15.0, "drawn in" & Large'Image & "s");
    end Test_Speed;
 
    --  Whether a font file is installed in the usual Linux font directories.

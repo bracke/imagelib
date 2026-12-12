@@ -76,6 +76,7 @@ package body Imagelib.Codecs.SVG.Raster is
       X_Top  : Real_Array_Access;
       X_Bot  : Real_Array_Access;
       Active : Index_Array_Access;
+      Spare  : Index_Array_Access;
       Events : Real_Array_Access;
       Acc    : Float_Array_Access;
       Count  : Natural := 0;
@@ -142,6 +143,82 @@ package body Imagelib.Codecs.SVG.Raster is
          end;
       end Accumulate;
 
+      --  Order the active edges by x at the middle of the strip (X_Top + X_Bot
+      --  set), stably. By insertion, which is linear when they are in the order
+      --  the last strip left them; but an edge joins at the end, and on a long
+      --  row of glyphs each one joining would walk past all the edges right of
+      --  it, so once insertion has moved more than a few times as many edges as
+      --  there are, the rest is merged. A stable sort gives the same order
+      --  however it gets there.
+      procedure Sort_Active is
+         function Key (K : Positive) return Real is (X_Top (K) + X_Bot (K));
+
+         Allowed : constant Natural := 4 * Count + 64;
+         Moves   : Natural := 0;
+
+         --  Bottom-up merging, from Active into Spare and back.
+         procedure Merge_All is
+            From : Index_Array_Access := Active;
+            Into : Index_Array_Access := Spare;
+            Run  : Positive := 1;
+         begin
+            while Run < Count loop
+               declare
+                  Lo : Positive := 1;
+               begin
+                  while Lo <= Count loop
+                     declare
+                        Mid : constant Positive := Natural'Min (Lo + Run, Count + 1);
+                        Hi  : constant Positive := Natural'Min (Lo + 2 * Run, Count + 1);
+                        L   : Positive := Lo;
+                        R   : Positive := Mid;
+                     begin
+                        for At_Index in Lo .. Hi - 1 loop
+                           if R >= Hi or else (L < Mid and then Key (From (L)) <= Key (From (R))) then
+                              Into (At_Index) := From (L);
+                              L := L + 1;
+                           else
+                              Into (At_Index) := From (R);
+                              R := R + 1;
+                           end if;
+                        end loop;
+                        Lo := Hi;
+                     end;
+                  end loop;
+               end;
+               declare
+                  Swap : constant Index_Array_Access := From;
+               begin
+                  From := Into;
+                  Into := Swap;
+               end;
+               Run := 2 * Run;
+            end loop;
+            if From /= Active then
+               Active (1 .. Count) := From (1 .. Count);
+            end if;
+         end Merge_All;
+      begin
+         for I in 2 .. Count loop
+            declare
+               K  : constant Positive := Active (I);
+               XM : constant Real := Key (K);
+               J  : Natural := I - 1;
+            begin
+               while J >= 1 and then Key (Active (J)) > XM loop
+                  Active (J + 1) := Active (J);
+                  J := J - 1;
+                  Moves := Moves + 1;
+               end loop;
+               Active (J + 1) := K;
+            end;
+            if Moves > Allowed then
+               Merge_All;
+               return;
+            end if;
+         end loop;
+      end Sort_Active;
+
       --  The strip A .. B of a pixel row, no edge starting or ending inside
       --  it: split where edges cross, then its spans by the fill rule, each
       --  bounded by two edges whose coverage is accumulated exactly.
@@ -160,19 +237,7 @@ package body Imagelib.Codecs.SVG.Raster is
             end;
          end loop;
          --  By x at the middle of the strip.
-         for I in 2 .. Count loop
-            declare
-               K  : constant Positive := Active (I);
-               XM : constant Real := X_Top (K) + X_Bot (K);
-               J  : Natural := I - 1;
-            begin
-               while J >= 1 and then X_Top (Active (J)) + X_Bot (Active (J)) > XM loop
-                  Active (J + 1) := Active (J);
-                  J := J - 1;
-               end loop;
-               Active (J + 1) := K;
-            end;
-         end loop;
+         Sort_Active;
          --  Edges crossing inside the strip: split it at the first crossing.
          if Rectilinear and then Depth < 12 and then D > 1.0 / 1024.0 then
             declare
@@ -227,6 +292,7 @@ package body Imagelib.Codecs.SVG.Raster is
          Free (X_Top);
          Free (X_Bot);
          Free (Active);
+         Free (Spare);
          Free (Events);
          Free (Acc);
       end Release;
@@ -273,6 +339,7 @@ package body Imagelib.Codecs.SVG.Raster is
       X_Top := new Real_Array (1 .. N);
       X_Bot := new Real_Array (1 .. N);
       Active := new Index_Array (1 .. N);
+      Spare := new Index_Array (1 .. N);
       Events := new Real_Array (1 .. 2 * N + 32);
       Acc := new Float_Array'(0 .. Width + 1 => 0.0);
       declare

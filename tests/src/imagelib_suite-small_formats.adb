@@ -73,6 +73,13 @@ package body Imagelib_Suite.Small_Formats is
       Same ("bmp_v5_alpha.bmp");
       Same ("bmp_rle8.bmp");
       Same ("bmp_rle4.bmp");
+      declare
+         Data : Imagelib.Byte_Array := S.Read ("bmp_16_565.bmp");
+      begin
+         --  The blue mask, after the 40-byte header, emptied: blue is 0.
+         Data (Data'First + 62 .. Data'First + 65) := [others => 0];
+         S.Assert_Outcome (Data, Imagelib.Decoded, "a BITFIELDS image with an empty mask");
+      end;
    end Test_BMP;
 
    procedure Test_ICO (T : in out AUnit.Test_Cases.Test_Case'Class) is

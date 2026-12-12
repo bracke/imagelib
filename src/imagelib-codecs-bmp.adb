@@ -182,7 +182,9 @@ package body Imagelib.Codecs.BMP is
    function Extract (Value : Word; Mask : Word; Place : Channel) return Byte is
       V : constant Word := Interfaces.Shift_Right (Value and Mask, Place.Shift);
    begin
-      if Place.Max = 255 then
+      if Place.Max = 0 then
+         return 0;  --  a channel with no bits
+      elsif Place.Max = 255 then
          return Byte (V);
       end if;
       return Byte ((V * 255 + Place.Max / 2) / Place.Max);

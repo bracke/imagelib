@@ -2,8 +2,9 @@ with Ada.Containers.Vectors;
 with Ada.Streams;
 
 --  Images decoded to RGBA, in Ada, with no C library: the raster formats a
---  desktop application meets -- PNG, JPEG, GIF, BMP, ICO, PNM, XPM, TIFF and
---  WebP -- and SVG at icon grade, rendered at the size asked for.
+--  desktop application meets -- PNG, JPEG, GIF, BMP, ICO, PNM, XPM, TIFF
+--  (BigTIFF and JPEG-compressed TIFF among them) and WebP -- and SVG at icon
+--  grade, rendered at the size asked for.
 --
 --  One call takes an encoded image (bytes, or a file) and gives back its
 --  pixels: four bytes each, R G B A, straight (not premultiplied) alpha,
@@ -11,6 +12,10 @@ with Ada.Streams;
 --  Whatever the source -- a palette, grey, 16-bit channels, CMYK, an
 --  interlaced or animated file -- the result is that one layout; an
 --  animation gives its first frame.
+--
+--  A photo is turned upright as its orientation says -- a JPEG's EXIF
+--  block, a TIFF's Orientation tag -- as browsers and most viewers show it,
+--  unless the caller asks for the pixels as stored (Orient => False).
 --
 --  Every decode is bounded (Limits): a header declaring more pixels than
 --  allowed is refused from the header, before anything is allocated for it,
@@ -82,13 +87,20 @@ package Imagelib is
 
    --  The size an encoded image declares, from its header, without decoding
    --  it: for a caller to size a buffer, or refuse an image, before paying
-   --  for a decode. An SVG's is its width and height, or its viewBox's.
+   --  for a decode. An SVG's is its width and height, or its viewBox's. With
+   --  Orient, it is the size Decode gives with Orient: a JPEG or TIFF turned
+   --  a quarter by its orientation has its width and height swapped.
    --
    --  @param Data The encoded image.
    --  @param Width The declared width when True.
    --  @param Height The declared height when True.
+   --  @param Orient Whether the size is the image's once turned upright.
    --  @return True when the size was read.
-   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean;
+   function Extent
+     (Data   : Byte_Array;
+      Width  : out Natural;
+      Height : out Natural;
+      Orient : Boolean := True) return Boolean;
 
    --  Decode an encoded image held in memory.
    --
@@ -98,19 +110,28 @@ package Imagelib is
    --  scaled up only when Upscale is True, and an SVG is drawn at exactly
    --  that fit, sharp at any size.
    --
+   --  With Orient, a JPEG with an EXIF orientation, or a TIFF with an
+   --  Orientation tag, is turned upright (and mirrored, as it says) before
+   --  it is fitted, so the result is the upright image's fit; turned a
+   --  quarter, its width and height are swapped. Bounds hold either way:
+   --  a side and a pixel count do not change when an image is turned.
+   --
    --  @param Data The encoded image.
    --  @param Result The pixels when Status is Decoded; empty otherwise.
    --  @param Status How the decode went.
    --  @param Max_Side The longest side wanted, 0 for the image's own size.
    --  @param Upscale Whether a raster smaller than Max_Side is enlarged.
    --  @param Bounds What the decode may cost.
+   --  @param Orient Whether the image is turned as its orientation says;
+   --    False gives the pixels as stored.
    procedure Decode
      (Data     : Byte_Array;
       Result   : out Image;
       Status   : out Outcome;
       Max_Side : Natural := 0;
       Upscale  : Boolean := False;
-      Bounds   : Limits := Default_Limits);
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True);
 
    --  Decode an image file: Decode over its bytes, at most
    --  Bounds.Max_Input_Bytes of them (a larger file is Over_Limit, unread).
@@ -121,13 +142,16 @@ package Imagelib is
    --  @param Max_Side The longest side wanted, 0 for the image's own size.
    --  @param Upscale Whether a raster smaller than Max_Side is enlarged.
    --  @param Bounds What the decode may cost.
+   --  @param Orient Whether the image is turned as its orientation says;
+   --    False gives the pixels as stored.
    procedure Decode_File
      (Path     : String;
       Result   : out Image;
       Status   : out Outcome;
       Max_Side : Natural := 0;
       Upscale  : Boolean := False;
-      Bounds   : Limits := Default_Limits);
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True);
 
    --  Source scaled to exactly Width x Height: by area average where it
    --  shrinks (no aliasing), bilinearly where it grows, both in premultiplied

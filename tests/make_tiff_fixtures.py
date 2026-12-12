@@ -8,9 +8,14 @@ Test-only: imagelib never runs this. Run from tests/:
 Some fixtures are written by PIL (libtiff's own encoders); the rest are put
 together here with struct, for what PIL cannot write: big-endian files,
 planar configuration 2, tiles, associated alpha, fill order 2, the old LSB
-LZW code order, YCbCr. Expected pixels come from PIL's decode
-(make_expected.py), except for 16-bit grey, which PIL clips to 255 where
-imagelib keeps the high byte; that one is computed here.
+LZW code order, YCbCr, BigTIFF, and JPEG strips and tiles (streams PIL's
+JPEG encoder writes, split here into JPEGTables and abbreviated streams as
+libtiff writes them). Expected pixels come from PIL's decode
+(make_expected.py), libtiff's for TIFF, except for 16-bit grey, which PIL
+clips to 255 where imagelib keeps the high byte; that one is computed here.
+
+The orientation fixtures (orient<n>.jpg and orient<n>.tif, n = 1 .. 8) are
+made here too; their expected pixels are PIL's ImageOps.exif_transpose.
 """
 import os
 import random
@@ -23,7 +28,7 @@ import make_expected  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
-SHORT, LONG, RATIONAL = 3, 4, 5
+SHORT, LONG, RATIONAL, UNDEFINED, LONG8 = 3, 4, 5, 7, 16
 
 
 # --------------------------------------------------------------------------
@@ -172,12 +177,21 @@ def chunks_of(px, w, h, spp, bps, order, planar, cw, ch, tiled, predictor, compr
     return result
 
 
-def write_tiff(name, w, h, tags, chunks, order="<", tiled=False, self_next=False, reverse=False):
-    """Header, chunk data, out-of-line values, then the one directory."""
+def write_tiff(name, w, h, tags, chunks, order="<", tiled=False, self_next=False, reverse=False, big=False,
+               offset_kind=None):
+    """Header, chunk data, out-of-line values, then the one directory: a
+    classic TIFF, or a BigTIFF (8-byte offsets and counts) when big. The
+    chunks' offsets and counts are LONGs, or offset_kind (LONG8)."""
     if reverse:
         chunks = [reverse_bits(c) for c in chunks]
-    body = bytearray(b"II*\0" if order == "<" else b"MM\0*")
-    body += b"\0\0\0\0"
+    word = 8 if big else 4
+    offset_code = "Q" if big else "I"
+    if big:
+        body = bytearray(b"II+\0" if order == "<" else b"MM\0+")
+        body += struct.pack(order + "HH", 8, 0) + bytes(8)
+    else:
+        body = bytearray(b"II*\0" if order == "<" else b"MM\0*")
+        body += b"\0\0\0\0"
     offsets = []
     for c in chunks:
         offsets.append(len(body))
@@ -185,8 +199,8 @@ def write_tiff(name, w, h, tags, chunks, order="<", tiled=False, self_next=False
         if len(body) % 2:
             body += b"\0"
     tags = dict(tags)
-    tags[324 if tiled else 273] = (LONG, offsets)
-    tags[325 if tiled else 279] = (LONG, [len(c) for c in chunks])
+    tags[324 if tiled else 273] = (offset_kind or LONG, offsets)
+    tags[325 if tiled else 279] = (offset_kind or LONG, [len(c) for c in chunks])
     tags[256] = (LONG, [w])
     tags[257] = (LONG, [h])
     entries = []
@@ -196,22 +210,33 @@ def write_tiff(name, w, h, tags, chunks, order="<", tiled=False, self_next=False
             raw = struct.pack(order + "%dH" % len(values), *values)
         elif kind == LONG:
             raw = struct.pack(order + "%dI" % len(values), *values)
+        elif kind == LONG8:
+            raw = struct.pack(order + "%dQ" % len(values), *values)
+        elif kind == UNDEFINED:
+            raw = bytes(values)
         else:
             raw = b"".join(struct.pack(order + "II", n, d) for n, d in values)
-        if len(raw) <= 4:
-            entries.append((tag, kind, len(values), raw.ljust(4, b"\0")))
+        if len(raw) <= word:
+            entries.append((tag, kind, len(values), raw.ljust(word, b"\0")))
         else:
             where = len(body)
             body += raw
             if len(body) % 2:
                 body += b"\0"
-            entries.append((tag, kind, len(values), struct.pack(order + "I", where)))
+            entries.append((tag, kind, len(values), struct.pack(order + offset_code, where)))
     ifd = len(body)
-    body[4:8] = struct.pack(order + "I", ifd)
-    body += struct.pack(order + "H", len(entries))
-    for tag, kind, count, value in entries:
-        body += struct.pack(order + "HHI", tag, kind, count) + value
-    body += struct.pack(order + "I", ifd if self_next else 0)
+    if big:
+        body[8:16] = struct.pack(order + "Q", ifd)
+        body += struct.pack(order + "Q", len(entries))
+        for tag, kind, count, value in entries:
+            body += struct.pack(order + "HHQ", tag, kind, count) + value
+        body += struct.pack(order + "Q", ifd if self_next else 0)
+    else:
+        body[4:8] = struct.pack(order + "I", ifd)
+        body += struct.pack(order + "H", len(entries))
+        for tag, kind, count, value in entries:
+            body += struct.pack(order + "HHI", tag, kind, count) + value
+        body += struct.pack(order + "I", ifd if self_next else 0)
     path = os.path.join(OUT, name)
     with open(path, "wb") as f:
         f.write(body)
@@ -220,7 +245,7 @@ def write_tiff(name, w, h, tags, chunks, order="<", tiled=False, self_next=False
 
 def make(name, px, w, h, spp, bps, photometric, *, order="<", planar=False, tile=None, rows=None,
          compression=1, predictor=1, extra=None, colormap=None, reverse=False, more=None, old_lzw=False,
-         self_next=False):
+         self_next=False, big=False, offset_kind=None):
     tiled = tile is not None
     cw, ch = tile if tiled else (w, rows or h)
     compress = (lambda d: lzw(d, True)) if old_lzw else COMPRESSORS[compression]
@@ -246,7 +271,7 @@ def make(name, px, w, h, spp, bps, photometric, *, order="<", planar=False, tile
     if reverse:
         tags[266] = (SHORT, [2])
     tags.update(more or {})
-    return write_tiff(name, w, h, tags, chunks, order, tiled, self_next, reverse)
+    return write_tiff(name, w, h, tags, chunks, order, tiled, self_next, reverse, big, offset_kind)
 
 
 # --------------------------------------------------------------------------
@@ -391,5 +416,263 @@ def main():
     make("ccitt.tif", picture(8, 4, 1, 1), 8, 4, 1, 1, 0, compression=1, more={259: (SHORT, [4])})
 
 
+# --------------------------------------------------------------------------
+# JPEG in TIFF
+# --------------------------------------------------------------------------
+
+def jpeg_of(im, subsampling, stored_rgb=False):
+    """A baseline JPEG of im by PIL's encoder (standard Huffman tables, so
+    every chunk shares them). stored_rgb: the RGB samples are written as
+    they are, not converted to YCbCr, as a TIFF with photometric RGB holds
+    them (PIL takes a YCbCr image's samples as already converted)."""
+    import io
+    from PIL import Image
+    if stored_rgb:
+        im = Image.frombytes("YCbCr", im.size, im.tobytes())
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=90, subsampling=subsampling)
+    return out.getvalue()
+
+
+def split_jpeg(data):
+    """A whole JPEG stream as libtiff writes one into a TIFF: its tables
+    (SOI, DQT, DHT, EOI) and the abbreviated stream (SOI, SOF, SOS ...
+    EOI); APPn and COM segments are dropped."""
+    assert data[:2] == b"\xff\xd8"
+    tables, frame = bytearray(b"\xff\xd8"), bytearray(b"\xff\xd8")
+    i = 2
+    while True:
+        marker = data[i + 1]
+        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        segment = data[i:i + 2 + length]
+        if marker == 0xDA:
+            frame += data[i:]
+            break
+        if marker in (0xDB, 0xC4):
+            tables += segment
+        elif marker in (0xC0, 0xC1, 0xDD):
+            frame += segment
+        i += 2 + length
+    return bytes(tables + b"\xff\xd9"), bytes(frame)
+
+
+def renamed(frame, ids):
+    """An abbreviated stream with its components' identifiers replaced, in
+    the frame header and the scan header."""
+    frame = bytearray(frame)
+    i = 2
+    while True:
+        marker = frame[i + 1]
+        length = struct.unpack(">H", frame[i + 2:i + 4])[0]
+        if marker == 0xC0:
+            for c in range(frame[i + 9]):
+                frame[i + 10 + 3 * c] = ids[c]
+        elif marker == 0xDA:
+            for c in range(frame[i + 4]):
+                frame[i + 5 + 2 * c] = ids[c]
+            return bytes(frame)
+        i += 2 + length
+
+
+def padded(im, box):
+    """The part of im in box, its last row and column repeated where box
+    goes past it, as an encoder pads a block (black would be an edge)."""
+    x0, y0, x1, y1 = box
+    part = im.crop((x0, y0, min(x1, im.width), min(y1, im.height)))
+    out = im.crop(box)
+    out.paste(part, (0, 0))
+    for x in range(part.width, out.width):
+        out.paste(part.crop((part.width - 1, 0, part.width, part.height)), (x, 0))
+    for y in range(part.height, out.height):
+        out.paste(out.crop((0, part.height - 1, out.width, part.height)), (0, y))
+    return out
+
+
+def jpeg_tiff(name, im, photometric, *, tile=None, rows=None, subsampling=0, stored_rgb=False, ids=None,
+              full_last=False, order="<", big=False, more=None):
+    """A JPEG-compressed TIFF of im: each strip (rows high; the last one
+    rows high when full_last, past the image) or tile a stream of its own,
+    sharing one JPEGTables."""
+    w, h = im.size
+    spp = len(im.getbands())
+    if tile:
+        cw, ch = tile
+        boxes = [(x, y, x + cw, y + ch) for y in range(0, h, ch) for x in range(0, w, cw)]
+    else:
+        ch = rows or h
+        boxes = [(0, y, w, y + (ch if full_last else min(ch, h - y))) for y in range(0, h, ch)]
+    shared, chunks = None, []
+    for box in boxes:
+        tables, frame = split_jpeg(jpeg_of(padded(im, box), subsampling, stored_rgb))
+        assert shared in (None, tables), "the chunks' tables differ"
+        shared = tables
+        chunks.append(renamed(frame, ids) if ids else frame)
+    tags = {
+        258: (SHORT, [8] * spp),
+        259: (SHORT, [7]),
+        262: (SHORT, [photometric]),
+        277: (SHORT, [spp]),
+        284: (SHORT, [1]),
+        347: (UNDEFINED, list(shared)),
+    }
+    if tile:
+        tags[322] = (LONG, [tile[0]])
+        tags[323] = (LONG, [tile[1]])
+    else:
+        tags[278] = (LONG, [ch])
+    if photometric == 6:
+        tags[530] = (SHORT, [2, 2] if subsampling == 2 else [1, 1])
+    tags.update(more or {})
+    return write_tiff(name, w, h, tags, chunks, order, tile is not None, big=big,
+                      offset_kind=LONG8 if big else None)
+
+
+def photo(w, h):
+    """A smooth picture, as JPEG is meant for: no two places alike, so a
+    strip or tile out of place shows, but no hard edge in its colour, where
+    jpeglib's chroma upsampling (replicated) and libjpeg's (interpolated)
+    part by far more than the suite allows."""
+    import math
+    from PIL import Image
+    im = Image.new("RGB", (w, h))
+    im.putdata([(int(40 + 180 * x / w), int(30 + 190 * y / h),
+                 int(128 + 90 * math.sin(x / 7.0) * math.cos(y / 5.0)))
+                for y in range(h) for x in range(w)])
+    return im
+
+
+def jpeg_fixtures():
+    from PIL import Image
+    im = photo(40, 30)
+
+    # Written by PIL through libtiff: RGB (components R, G, B), grey, and
+    # YCbCr (1, 2, 3), each in strips.
+    for mode, name in [("RGB", "jpeg_rgb.tif"), ("L", "jpeg_grey.tif"), ("YCbCr", "jpeg_ycbcr.tif")]:
+        path = os.path.join(OUT, name)
+        (im.convert(mode) if mode != "YCbCr" else im.convert("YCbCr")).save(
+            path, compression="jpeg", tiffinfo={278: 16})
+        expected(path)
+
+    # Put together here, decoded by libtiff (through PIL).
+    expected(jpeg_tiff("jpeg_ycbcr420_strips.tif", im, 6, rows=16, subsampling=2))
+    expected(jpeg_tiff("jpeg_ycbcr420_full_last.tif", im, 6, rows=16, subsampling=2, full_last=True))
+    expected(jpeg_tiff("mm_jpeg_ycbcr420_tiles.tif", im, 6, tile=(16, 16), subsampling=2, order=">"))
+    expected(jpeg_tiff("jpeg_grey_tiles.tif", im.convert("L"), 1, tile=(16, 16)))
+    # The photometric tag, not the stream, says what it holds: RGB samples
+    # whose components are named 1, 2, 3 (a JPEG reader would take them
+    # for YCbCr), and YCbCr whose components are named R, G, B.
+    expected(jpeg_tiff("jpeg_rgb_ids123.tif", im, 2, rows=8, stored_rgb=True))
+    expected(jpeg_tiff("jpeg_ycbcr_ids_rgb.tif", im, 6, rows=16, subsampling=2, ids=b"RGB"))
+    expected(jpeg_tiff("bigtiff_jpeg_ycbcr420.tif", im, 6, rows=16, subsampling=2, big=True))
+
+    # Old-style JPEG (compression 6): one whole JFIF stream, which
+    # JPEGInterchangeFormat points at; the strip is the same stream.
+    stream = jpeg_of(im, 2)
+    expected(old_jpeg("old_jpeg_interchange.tif", im.size, stream))
+
+    # Old-style with no JPEGInterchangeFormat: the strip a whole stream.
+    expected(old_jpeg("old_jpeg_strip.tif", im.size, stream, interchange=False))
+
+    # A few hundred bytes declaring 8000 x 8000 (within the limits), as JPEG.
+    tables, frame = split_jpeg(jpeg_of(Image.new("L", (16, 16)), 0))
+    write_tiff("jpeg_huge_claim.tif", 8000, 8000, {
+        258: (SHORT, [8]), 259: (SHORT, [7]), 262: (SHORT, [1]), 277: (SHORT, [1]),
+        278: (LONG, [8000]), 347: (UNDEFINED, list(tables))}, [frame])
+
+
+def old_jpeg(name, size, stream, interchange=True):
+    """An old-style JPEG TIFF: the stream first, then the directory; the
+    stream is the one strip, and JPEGInterchangeFormat's when interchange."""
+    w, h = size
+    body = bytearray(b"II*\0\0\0\0\0")
+    where = len(body)
+    body += stream
+    if len(body) % 2:
+        body += b"\0"
+    tags = {256: (LONG, w), 257: (LONG, h), 258: (SHORT, 8), 259: (SHORT, 6), 262: (SHORT, 6),
+            273: (LONG, where), 277: (SHORT, 3), 278: (LONG, h), 279: (LONG, len(stream))}
+    if interchange:
+        tags.update({513: (LONG, where), 514: (LONG, len(stream))})
+    bps_at = len(body)
+    body += struct.pack("<3H", 8, 8, 8)
+    ifd = len(body)
+    body[4:8] = struct.pack("<I", ifd)
+    body += struct.pack("<H", len(tags))
+    for tag in sorted(tags):
+        kind, value = tags[tag]
+        if tag == 258:
+            body += struct.pack("<HHII", tag, SHORT, 3, bps_at)
+        elif kind == SHORT:
+            body += struct.pack("<HHIHH", tag, kind, 1, value, 0)
+        else:
+            body += struct.pack("<HHII", tag, kind, 1, value)
+    body += struct.pack("<I", 0)
+    path = os.path.join(OUT, name)
+    with open(path, "wb") as f:
+        f.write(body)
+    return path
+
+
+# --------------------------------------------------------------------------
+# BigTIFF
+# --------------------------------------------------------------------------
+
+def bigtiff_fixtures():
+    expected(make("bigtiff_rgb_lzw.tif", picture(23, 13, 3, 255, noise=3), 23, 13, 3, 8, 2, rows=5,
+                  compression=5, big=True, offset_kind=LONG8))
+    # PIL reads no big-endian BigTIFF (it takes the version from the wrong
+    # byte): the expected pixels are its decode of the little-endian twin.
+    px = picture(37, 21, 3, 255, noise=2)
+    twin = make("twin.tif", px, 37, 21, 3, 8, 2, tile=(16, 16), compression=8, big=True)
+    expected(twin)
+    path = make("mm_bigtiff_tiles_deflate.tif", px, 37, 21, 3, 8, 2, order=">", tile=(16, 16), compression=8,
+                big=True)
+    os.replace(twin + ".rgba", path + ".rgba")
+    os.remove(twin)
+    expected(make("bigtiff_rgba_planar_packbits.tif", alpha_picture(20, 18, False), 20, 18, 4, 8, 2,
+                  planar=True, rows=7, compression=32773, extra=[2], big=True, offset_kind=LONG8))
+    # Refused: a strip past the end, and a strip count past any file.
+    for name, field, value in [("bigtiff_strip_past_end.tif", 12, None),
+                               ("bigtiff_huge_count.tif", 4, 2 ** 64 - 1)]:
+        path = make(name, picture(8, 4, 1, 255), 8, 4, 1, 8, 1, big=True, offset_kind=LONG8)
+        data = bytearray(open(path, "rb").read())
+        ifd = struct.unpack("<Q", data[8:16])[0]
+        for e in range(struct.unpack("<Q", data[ifd:ifd + 8])[0]):
+            at = ifd + 8 + 20 * e
+            if struct.unpack("<H", data[at:at + 2])[0] == 273:
+                data[at + field:at + field + 8] = struct.pack("<Q", value if value else len(data) + 100)
+        open(path, "wb").write(data)
+    # The same few bytes declaring 8000 x 8000 as huge_claim.tif.
+    write_tiff("bigtiff_huge_claim.tif", 8000, 8000, {
+        258: (SHORT, [8]), 259: (SHORT, [5]), 262: (SHORT, [1]), 277: (SHORT, [1]),
+        278: (LONG, [8000])}, [lzw(bytes(100))], big=True, offset_kind=LONG8)
+
+
+# --------------------------------------------------------------------------
+# Orientation
+# --------------------------------------------------------------------------
+
+def orientation_fixtures():
+    """A 12 x 7 picture with no symmetry, under each of the eight
+    orientations, as a JPEG (EXIF; chroma not subsampled, its edges being
+    hard) and a TIFF (tag 274)."""
+    from PIL import Image, ImageOps
+    im = Image.new("RGB", (12, 7))
+    im.putdata([(x * 21, y * 36, 200 if (x < 3 and y < 2) else 40) for y in range(7) for x in range(12)])
+    for n in range(1, 9):
+        exif = Image.Exif()
+        exif[0x0112] = n
+        jpg = os.path.join(OUT, "orient%d.jpg" % n)
+        im.save(jpg, "JPEG", quality=95, subsampling=0, exif=exif)
+        tif = os.path.join(OUT, "orient%d.tif" % n)
+        im.save(tif, "TIFF", tiffinfo={274: n})
+        for path in (jpg, tif):
+            upright = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
+            make_expected.write(path + ".rgba", upright.width, upright.height, upright.tobytes())
+
+
 if __name__ == "__main__":
     main()
+    jpeg_fixtures()
+    bigtiff_fixtures()
+    orientation_fixtures()

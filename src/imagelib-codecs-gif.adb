@@ -50,7 +50,7 @@ package body Imagelib.Codecs.GIF is
       declare
          W, H : Natural;
       begin
-         if not Extent (Data, W, H) then
+         if not Imagelib.Codecs.GIF.Extent (Data, W, H) then
             Status := Malformed;
             Free (Storage);
             return;

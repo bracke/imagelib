@@ -3,6 +3,7 @@ with Ada.Unchecked_Deallocation;
 
 with Zlib;
 
+with Imagelib.Codecs.JPEG;
 with Imagelib.Codecs.TIFF.LZW;
 with Imagelib.Inflation;
 
@@ -29,7 +30,8 @@ package body Imagelib.Codecs.TIFF is
      (Image_Width, Image_Length, Bits_Per_Sample, Compression, Photometric, Fill_Order, Strip_Offsets,
       Samples_Per_Pixel, Rows_Per_Strip, Strip_Byte_Counts, Planar_Configuration, Predictor, Color_Map,
       Tile_Width, Tile_Length, Tile_Offsets, Tile_Byte_Counts, Ink_Set, Extra_Samples, Sample_Format,
-      YCbCr_Coefficients, YCbCr_Sub_Sampling, Reference_Black_White);
+      YCbCr_Coefficients, YCbCr_Sub_Sampling, Reference_Black_White, Image_Orientation, JPEG_Tables,
+      JPEG_Interchange, JPEG_Interchange_Length);
 
    Tag_Codes : constant array (Tag_Name) of Natural :=
      [Image_Width => 256, Image_Length => 257, Bits_Per_Sample => 258, Compression => 259, Photometric => 262,
@@ -37,7 +39,8 @@ package body Imagelib.Codecs.TIFF is
       Strip_Byte_Counts => 279, Planar_Configuration => 284, Predictor => 317, Color_Map => 320,
       Tile_Width => 322, Tile_Length => 323, Tile_Offsets => 324, Tile_Byte_Counts => 325, Ink_Set => 332,
       Extra_Samples => 338, Sample_Format => 339, YCbCr_Coefficients => 529, YCbCr_Sub_Sampling => 530,
-      Reference_Black_White => 532];
+      Reference_Black_White => 532, Image_Orientation => 274, JPEG_Tables => 347, JPEG_Interchange => 513,
+      JPEG_Interchange_Length => 514];
 
    --  Where a tag's values are: Count values of TIFF type Kind from byte
    --  Where (counted from the file's start), already checked to lie in it.
@@ -55,17 +58,23 @@ package body Imagelib.Codecs.TIFF is
       Fields : Field_Table;
    end record;
 
-   --  The bytes one value of a TIFF type takes, 0 for a type not known.
+   --  The bytes one value of a TIFF type takes, 0 for a type not known;
+   --  16 to 18 are BigTIFF's LONG8, SLONG8 and IFD8.
    function Type_Size (Kind : Big) return Big is
      (case Kind is
-         when 1 | 2 | 6 | 7   => 1,
-         when 3 | 8           => 2,
-         when 4 | 9 | 11 | 13 => 4,
-         when 5 | 10 | 12     => 8,
-         when others          => 0);
+         when 1 | 2 | 6 | 7        => 1,
+         when 3 | 8                => 2,
+         when 4 | 9 | 11 | 13      => 4,
+         when 5 | 10 | 12 | 16 .. 18 => 8,
+         when others               => 0);
+
+   --  Larger than any file: what an 8-byte value past it is read as, so
+   --  that sums and products of what a file declares stay in 64 bits.
+   Beyond : constant Big := 2 ** 48;
 
    --  The unsigned integer of Size bytes at byte P of Data, in the file's
-   --  byte order. P .. P + Size - 1 must lie in Data.
+   --  byte order, Beyond when it is larger. P .. P + Size - 1 must lie in
+   --  Data.
    function Unsigned (Data : Byte_Array; Little : Boolean; P : Big; Size : Positive) return Big is
       Result : Big := 0;
    begin
@@ -73,18 +82,26 @@ package body Imagelib.Codecs.TIFF is
          declare
             K : constant Big := (if Little then Big (Size - 1 - I) else Big (I));
          begin
-            Result := Result * 256 + Big (Data (Data'First + Offset (P + K)));
+            Result := Big'Min (Beyond, Result * 256 + Big (Data (Data'First + Offset (P + K))));
          end;
       end loop;
       return Result;
    end Unsigned;
 
-   --  Read the header and the first directory. Decoded when they were read;
-   --  Malformed when they break the format; Unsupported for BigTIFF.
+   --  Read the header and the first directory, of a classic TIFF or a
+   --  BigTIFF. Decoded when they were read; Malformed when they break the
+   --  format.
    procedure Read_Directory (Data : Byte_Array; Dir : out Directory; Status : out Outcome) is
       Length : constant Big := Big (Data'Length);
       Start  : Big;
       Count  : Big;
+      --  Classic TIFF and BigTIFF differ only in these sizes: of an offset
+      --  or a value count (Word), of a directory's entry count, and of an
+      --  entry, whose values lie in it when they fit in one Word.
+      Word        : Positive := 4;
+      Count_Size  : Big := 2;
+      Entry_Size  : Big := 12;
+      Header_Size : Big := 8;
    begin
       Dir := (others => <>);
       Status := Malformed;
@@ -101,36 +118,47 @@ package body Imagelib.Codecs.TIFF is
       case Unsigned (Data, Dir.Little, 2, 2) is
          when 42 => null;
          when 43 =>
-            Status := Unsupported;  --  BigTIFF
-            return;
+            --  BigTIFF: the offset size (8) and a reserved 0, then an
+            --  8-byte offset of the first directory.
+            if Length < 16 or else Unsigned (Data, Dir.Little, 4, 2) /= 8
+              or else Unsigned (Data, Dir.Little, 6, 2) /= 0
+            then
+               return;
+            end if;
+            Word        := 8;
+            Count_Size  := 8;
+            Entry_Size  := 20;
+            Header_Size := 16;
          when others => return;
       end case;
 
       --  Only the first directory is read, so a chain of directories that
-      --  loops back on itself is never followed. Its entry count is a
-      --  16-bit value, and all its entries must lie in the file.
-      Start := Unsigned (Data, Dir.Little, 4, 4);
-      if Start < 8 or else Start + 2 > Length then
+      --  loops back on itself is never followed. All its entries must lie
+      --  in the file.
+      Start := Unsigned (Data, Dir.Little, Header_Size - Big (Word), Word);
+      if Start < Header_Size or else Start + Count_Size > Length then
          return;
       end if;
-      Count := Unsigned (Data, Dir.Little, Start, 2);
-      if Count = 0 or else Start + 2 + 12 * Count > Length then
+      Count := Unsigned (Data, Dir.Little, Start, Positive (Count_Size));
+      if Count = 0 or else Start + Count_Size + Entry_Size * Count > Length then
          return;
       end if;
       for E in 0 .. Count - 1 loop
          declare
-            Entry_At : constant Big := Start + 2 + 12 * E;
+            Entry_At : constant Big := Start + Count_Size + Entry_Size * E;
             Tag      : constant Big := Unsigned (Data, Dir.Little, Entry_At, 2);
             Kind     : constant Big := Unsigned (Data, Dir.Little, Entry_At + 2, 2);
-            Values   : constant Big := Unsigned (Data, Dir.Little, Entry_At + 4, 4);
+            Values   : constant Big := Unsigned (Data, Dir.Little, Entry_At + 4, Word);
             Size     : constant Big := Type_Size (Kind);
+            Value_At : constant Big := Entry_At + 4 + Big (Word);
          begin
             for Name in Tag_Name loop
                if Big (Tag_Codes (Name)) = Tag and then not Dir.Fields (Name).Present and then Size > 0 then
+                  --  Values at most Beyond: their bytes cannot overflow.
                   declare
                      Bytes : constant Big := Values * Size;
                      Where : constant Big :=
-                       (if Bytes <= 4 then Entry_At + 8 else Unsigned (Data, Dir.Little, Entry_At + 8, 4));
+                       (if Bytes <= Big (Word) then Value_At else Unsigned (Data, Dir.Little, Value_At, Word));
                   begin
                      if Where + Bytes > Length then
                         return;
@@ -156,6 +184,7 @@ package body Imagelib.Codecs.TIFF is
          when 1 | 7  => return Unsigned (Data, Dir.Little, F.Where + Index, 1);
          when 3      => return Unsigned (Data, Dir.Little, F.Where + 2 * Index, 2);
          when 4 | 13 => return Unsigned (Data, Dir.Little, F.Where + 4 * Index, 4);
+         when 16 | 18 => return Unsigned (Data, Dir.Little, F.Where + 8 * Index, 8);
          when others => return -1;
       end case;
    end Element;
@@ -181,12 +210,25 @@ package body Imagelib.Codecs.TIFF is
       end;
    end Rational;
 
-   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
+   --  The Orientation tag's value, 1 when it is absent or out of range.
+   function Turn_Of (Data : Byte_Array; Dir : Directory) return Orientation is
+      Value : constant Big := Scalar (Data, Dir, Image_Orientation, 1);
+   begin
+      return (if Value in 1 .. 8 then Orientation (Value) else 1);
+   end Turn_Of;
+
+   function Extent
+     (Data   : Byte_Array;
+      Width  : out Natural;
+      Height : out Natural;
+      Turn   : out Orientation) return Boolean
+   is
       Dir    : Directory;
       Status : Outcome;
    begin
       Width  := 0;
       Height := 0;
+      Turn   := 1;
       Read_Directory (Data, Dir, Status);
       if Status /= Decoded then
          return False;
@@ -198,6 +240,7 @@ package body Imagelib.Codecs.TIFF is
          if W in 1 .. Big (Natural'Last) and then H in 1 .. Big (Natural'Last) then
             Width  := Natural (W);
             Height := Natural (H);
+            Turn   := Turn_Of (Data, Dir);
             return True;
          end if;
          return False;
@@ -207,6 +250,7 @@ package body Imagelib.Codecs.TIFF is
       when others =>
          Width  := 0;
          Height := 0;
+         Turn   := 1;
          return False;
    end Extent;
 
@@ -233,6 +277,10 @@ package body Imagelib.Codecs.TIFF is
       Alpha         : Alpha_Kind := None;
       Kept          : Big := 1;          --  Channels held per pixel: the colour ones, then any alpha
       Sub_H, Sub_V  : Big := 1;          --  YCbCr chroma subsampling
+      JPEG          : Boolean := False;  --  Compression 7, or 6: each chunk a JPEG stream
+      --  Old-style JPEG (6) whose JPEGInterchangeFormat tag points at one
+      --  whole stream for the image: the image is that one chunk.
+      Interchange   : Boolean := False;
    end record;
 
    --  Work out the layout from the directory: Decoded when this decoder can
@@ -288,10 +336,12 @@ package body Imagelib.Codecs.TIFF is
       end loop;
 
       L.Scheme := Get (Compression, 1);
-      if L.Scheme not in 1 | 5 | 8 | 32_946 | 32_773 then
-         Status := Unsupported;  --  CCITT, JPEG and the rest
+      if L.Scheme not in 1 | 5 | 6 | 7 | 8 | 32_946 | 32_773 then
+         Status := Unsupported;  --  CCITT and the rest
          return;
       end if;
+      L.JPEG := L.Scheme in 6 | 7;
+      L.Interchange := L.Scheme = 6 and then Dir.Fields (JPEG_Interchange).Present;
 
       case Get (Predictor, 1) is
          when 1 => null;
@@ -306,9 +356,11 @@ package body Imagelib.Codecs.TIFF is
             return;
       end case;
 
+      --  A JPEG stream's bytes are never reversed (libtiff's JPEG codec
+      --  asks for no bit reversal).
       case Get (Fill_Order, 1) is
          when 1 => null;
-         when 2 => L.Reversed := True;
+         when 2 => L.Reversed := not L.JPEG;
          when others => return;
       end case;
 
@@ -341,9 +393,12 @@ package body Imagelib.Codecs.TIFF is
                return;
             end if;
          when 6 =>
-            --  YCbCr: 8-bit, interleaved, with no alpha; JPEG-compressed is refused above.
+            --  YCbCr: 8-bit, interleaved, with no alpha. A JPEG stream holds
+            --  its own subsampling, and is converted as it is decoded.
             L.Colour := 3;
-            if Dir.Fields (YCbCr_Sub_Sampling).Present then
+            if L.JPEG then
+               null;
+            elsif Dir.Fields (YCbCr_Sub_Sampling).Present then
                L.Sub_H := Element (Data, Dir, YCbCr_Sub_Sampling, 0);
                L.Sub_V := Element (Data, Dir, YCbCr_Sub_Sampling, 1);
             else
@@ -363,6 +418,15 @@ package body Imagelib.Codecs.TIFF is
       if L.Samples < L.Colour then
          return;
       end if;
+      --  JPEG: 8-bit, interleaved, each stream the image's own colour
+      --  channels and nothing else, grey, RGB or YCbCr.
+      if L.JPEG
+        and then (L.Bits /= 8 or else L.Planar or else L.Differenced or else L.Samples /= L.Colour
+                  or else L.Photometric not in 1 | 2 | 6)
+      then
+         Status := Unsupported;
+         return;
+      end if;
 
       --  The first extra sample is alpha as PIL reads it: associated
       --  (premultiplied) or unassociated, or, with no ExtraSamples tag at
@@ -377,7 +441,10 @@ package body Imagelib.Codecs.TIFF is
       end if;
       L.Kept := L.Colour + (if L.Alpha = None then 0 else 1);
 
-      if Has_Tiles then
+      if L.Interchange then
+         L.Chunk_Width  := L.Width;
+         L.Chunk_Height := L.Height;
+      elsif Has_Tiles then
          L.Tiled := True;
          L.Chunk_Width  := Get (Tile_Width, -1);
          L.Chunk_Height := Get (Tile_Length, -1);
@@ -391,7 +458,7 @@ package body Imagelib.Codecs.TIFF is
             return;
          end if;
       end if;
-      if L.Chunk_Width > 65_536 or else L.Chunk_Height > 65_536 then
+      if not L.Interchange and then (L.Chunk_Width > 65_536 or else L.Chunk_Height > 65_536) then
          Status := Over_Limit;
          return;
       end if;
@@ -417,9 +484,10 @@ package body Imagelib.Codecs.TIFF is
          Offsets : constant Tag_Name := (if L.Tiled then Tile_Offsets else Strip_Offsets);
          Counts  : constant Tag_Name := (if L.Tiled then Tile_Byte_Counts else Strip_Byte_Counts);
       begin
-         if Dir.Fields (Offsets).Count < Chunks
-           or else (Dir.Fields (Counts).Present and then Dir.Fields (Counts).Count < Chunks)
-           or else (not Dir.Fields (Counts).Present and then L.Scheme /= 1)
+         if not L.Interchange
+           and then (Dir.Fields (Offsets).Count < Chunks
+                     or else (Dir.Fields (Counts).Present and then Dir.Fields (Counts).Count < Chunks)
+                     or else (not Dir.Fields (Counts).Present and then L.Scheme /= 1))
          then
             return;
          end if;
@@ -683,7 +751,13 @@ package body Imagelib.Codecs.TIFF is
    --  Decoding
    ---------------------------------------------------------------------------
 
-   procedure Decode (Data : Byte_Array; Bounds : Limits; Result : out Image; Status : out Outcome) is
+   procedure Decode
+     (Data   : Byte_Array;
+      Bounds : Limits;
+      Result : out Image;
+      Status : out Outcome;
+      Turn   : out Orientation)
+   is
       Dir   : Directory;
       L     : Layout;
       Store : Byte_Array_Access;  --  Kept channels per pixel, row-major
@@ -698,6 +772,7 @@ package body Imagelib.Codecs.TIFF is
       end Release;
    begin
       Result := (others => <>);
+      Turn   := 1;
       Read_Directory (Data, Dir, Status);
       if Status /= Decoded then
          return;
@@ -710,7 +785,8 @@ package body Imagelib.Codecs.TIFF is
       declare
          Planes     : constant Big := (if L.Planar then L.Samples else 1);
          Per_Pixel  : constant Big := (if L.Planar then 1 else L.Samples);
-         YCbCr      : constant Boolean := L.Photometric = 6;
+         --  YCbCr samples converted here; a JPEG stream converts its own.
+         YCbCr      : constant Boolean := L.Photometric = 6 and then not L.JPEG;
          Block      : constant Big := L.Sub_H * L.Sub_V + 2;
          --  A row of a chunk, or for YCbCr a row of subsampling blocks.
          Row_Bytes  : constant Big :=
@@ -838,9 +914,48 @@ package body Imagelib.Codecs.TIFF is
 
          --  The most one stored byte can expand to: PackBits 64 (a two-byte
          --  run of 128), Deflate about 1032, LZW up to 4096 bytes a 12-bit code.
+         --  A Huffman-coded JPEG stream spends at least a bit on each 8 x 8
+         --  block of each component, about 1400 bytes of samples a byte at
+         --  most (three components, luma sampled 4 x 4); 4096 leaves room.
+         --  An arithmetic-coded stream can do better on a flat picture, and
+         --  one that does is refused: TIFF writers do not write them.
          Ratio : constant Big :=
            (case L.Scheme is
-               when 1 => 1, when 32_773 => 64, when 5 => 2_731, when others => 1_032);
+               when 1 => 1, when 32_773 => 64, when 5 => 2_731, when 6 | 7 => 4_096, when others => 1_032);
+
+         --  How a JPEG stream stores its colour, as the photometric tag says.
+         Colour : constant Imagelib.Codecs.JPEG.Stored_Colour :=
+           (case L.Photometric is
+               when 2 => Imagelib.Codecs.JPEG.RGB,
+               when 6 => Imagelib.Codecs.JPEG.YCbCr,
+               when others => Imagelib.Codecs.JPEG.Grey);
+
+         --  Where chunk Index's stored bytes are, Needed bytes when the file
+         --  gives no counts (uncompressed); -1 for a value that is no offset.
+         procedure Locate (Index, Needed : Big; Where, Size : out Big) is
+         begin
+            if L.Interchange then
+               Where := Element (Data, Dir, JPEG_Interchange, 0);
+               Size  :=
+                 (if Dir.Fields (JPEG_Interchange_Length).Present
+                  then Element (Data, Dir, JPEG_Interchange_Length, 0)
+                  else Big (Data'Length) - Where);
+            else
+               Where := Element (Data, Dir, Offsets, Index);
+               Size  := (if Dir.Fields (Counts).Present then Element (Data, Dir, Counts, Index) else Needed);
+            end if;
+         end Locate;
+
+         --  The JPEGTables stream that completes every abbreviated stream,
+         --  First .. Last in Data; empty when there is none.
+         Tables_First : constant Offset :=
+           (if Dir.Fields (JPEG_Tables).Present and then not L.Interchange
+            then Data'First + Offset (Dir.Fields (JPEG_Tables).Where) else Data'First);
+         Tables_Last  : constant Offset :=
+           (if Dir.Fields (JPEG_Tables).Present and then not L.Interchange
+            then Tables_First
+                 + Offset (Dir.Fields (JPEG_Tables).Count * Type_Size (Big (Dir.Fields (JPEG_Tables).Kind))) - 1
+            else Data'First - 1);
 
          --  Whether every chunk lies in the file and is large enough for
          --  what it must expand to, so that a small file declaring a large
@@ -854,10 +969,9 @@ package body Imagelib.Codecs.TIFF is
                      if Plane < L.Kept then
                         declare
                            Needed : constant Big := Rows_Of (Down) * Row_Bytes;
-                           Where  : constant Big := Element (Data, Dir, Offsets, Index);
-                           Size   : constant Big :=
-                             (if Dir.Fields (Counts).Present then Element (Data, Dir, Counts, Index) else Needed);
+                           Where, Size : Big;
                         begin
+                           Locate (Index, Needed, Where, Size);
                            if Where < 0 or else Size < 0 or else Where + Size > Big (Data'Length)
                              or else Size * Ratio < Needed
                            then
@@ -890,17 +1004,39 @@ package body Imagelib.Codecs.TIFF is
                         Top    : constant Big := Down * L.Chunk_Height;
                         Rows   : constant Big := Rows_Of (Down);
                         Needed : constant Big := Rows * Row_Bytes;
-                        --  Checked by Chunks_Fit to lie in the file.
-                        Where  : constant Big := Element (Data, Dir, Offsets, Chunk_Index);
-                        Size   : constant Big :=
-                          (if Dir.Fields (Counts).Present then Element (Data, Dir, Counts, Chunk_Index) else Needed);
+                        Where  : Big;  --  Checked by Chunks_Fit to lie in the file
+                        Size   : Big;
                         Ok     : Boolean;
+                        Failure : Outcome := Malformed;
                      begin
+                        Locate (Chunk_Index, Needed, Where, Size);
                         declare
                            Raw : Byte_Array renames
                              Data (Data'First + Offset (Where) .. Data'First + Offset (Where + Size) - 1);
                         begin
-                           if L.Reversed then
+                           if L.Scheme = 6
+                             and then (Raw'Length < 2 or else Raw (Raw'First) /= 16#FF#
+                                       or else Raw (Raw'First + 1) /= 16#D8#)
+                           then
+                              --  Old-style JPEG held as bare tables and
+                              --  entropy-coded strips, not whole streams.
+                              Failure := Unsupported;
+                              Ok := False;
+                           elsif L.JPEG then
+                              --  A whole tile, or a strip of Rows rows (a last
+                              --  strip may still be written full height).
+                              Imagelib.Codecs.JPEG.Decode_Embedded
+                                (Tables     => Data (Tables_First .. Tables_Last),
+                                 Stream     => Raw,
+                                 Colour     => Colour,
+                                 Bounds     => Bounds,
+                                 Width      => Positive (L.Chunk_Width),
+                                 Least_Rows => Positive (if L.Tiled then L.Chunk_Height else Rows),
+                                 Most_Rows  => Positive (L.Chunk_Height),
+                                 Output     => Chunk.all,
+                                 Status     => Failure);
+                              Ok := Failure = Decoded;
+                           elsif L.Reversed then
                               Copy := new Byte_Array (Raw'Range);
                               for I in Raw'Range loop
                                  Copy (I) := Reversed_Bits (Raw (I));
@@ -913,7 +1049,7 @@ package body Imagelib.Codecs.TIFF is
                         end;
                         if not Ok then
                            Release;
-                           Status := Malformed;
+                           Status := (if Failure = Decoded then Malformed else Failure);
                            return;
                         end if;
                         if L.Differenced then
@@ -934,6 +1070,7 @@ package body Imagelib.Codecs.TIFF is
 
       Convert (Data, Dir, L, Store.all, Result);
       Release;
+      Turn   := Turn_Of (Data, Dir);
       Status := Decoded;
    exception
       --  Nothing escapes: a failure anywhere is a malformed file.
@@ -941,6 +1078,7 @@ package body Imagelib.Codecs.TIFF is
          Release;
          Result := (others => <>);
          Status := Malformed;
+         Turn   := 1;
    end Decode;
 
 end Imagelib.Codecs.TIFF;

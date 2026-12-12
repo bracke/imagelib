@@ -12,6 +12,7 @@ with AUnit.Test_Cases;
 with Zlib;
 
 with Imagelib;
+with Imagelib.Font_Probe;
 with Imagelib_Test_Support;
 
 --  SVG against librsvg (through gdk-pixbuf, tests/make_expected.py): real
@@ -48,6 +49,7 @@ package body Imagelib_Suite.SVG is
    procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Text (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Font_Config (T : in out AUnit.Test_Cases.Test_Case'Class);
 
    overriding procedure Register_Tests (T : in out Case_Type) is
    begin
@@ -66,6 +68,8 @@ package body Imagelib_Suite.SVG is
         (T, Test_Speed'Access, "a complex icon draws at 1024 x 1024 in well under a second");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Text'Access, "text in installed fonts matches librsvg (skipped without the fonts)");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Font_Config'Access, "fontconfig's configuration: includes, aliases, rules and bounds");
    end Register_Tests;
 
    function Bytes (Text : String) return Imagelib.Byte_Array is
@@ -712,6 +716,121 @@ package body Imagelib_Suite.SVG is
          Close_Report;
          raise;
    end Test_Text;
+
+   procedure Test_Font_Config (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      package Probe renames Imagelib.Font_Probe;
+      use Ada.Strings.Unbounded;
+
+      Fixture : constant String := Ada.Directories.Full_Name ("fixtures/fontconfig");
+      Main    : constant String := Fixture & "/fonts.conf";
+      Bounds  : constant String := Ada.Directories.Full_Name ("obj/fontconfig-bounds");
+      LF      : constant Character := ASCII.LF;
+
+      function Lines_In (Text : String) return Natural is
+        (Ada.Strings.Fixed.Count (Text, [LF]));
+
+      procedure Write (Name : String; Text : String) is
+         File : Ada.Text_IO.File_Type;
+      begin
+         Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Name);
+         Ada.Text_IO.Put (File, Text);
+         Ada.Text_IO.Close (File);
+      end Write;
+
+      procedure Expect (Families, Languages, Wanted : String) is
+         Got : constant String := Probe.Substituted (Main, Families, Languages);
+      begin
+         Assert (Got = Wanted, Families & " in " & Languages & ": got " & Got);
+      end Expect;
+   begin
+      --  The fixture's files: the main one and conf.d's four whose names
+      --  start with a digit, in name order; the cycle back to the main file
+      --  and to itself read nothing more, the missing includes nothing, the
+      --  file that is not well-formed nothing.
+      Assert (Probe.Found (Main), "the fixture is read");
+      Assert (Probe.Files (Main) = Main & LF & Fixture & "/conf.d/10-generic.conf" & LF
+              & Fixture & "/conf.d/20-aliases.conf" & LF & Fixture & "/conf.d/30-languages.conf" & LF
+              & Fixture & "/conf.d/40-cycle.conf" & LF,
+              "files read: " & Probe.Files (Main));
+      --  Its directories: relative to it, under XDG_DATA_HOME, and
+      --  /usr/share/fonts once (with and without its slash).
+      Assert (Probe.Directories (Main) = Fixture & "/fonts" & LF
+              & Ada.Environment_Variables.Value ("XDG_DATA_HOME") & "/fonts" & LF & "/usr/share/fonts" & LF,
+              "directories: " & Probe.Directories (Main));
+      --  The 49-sansserif rule, the aliases (prefer before, accept after,
+      --  default at the end), bindings weak, same and strong, an
+      --  ignore-blanks test, language tests eq and contains; the rules for
+      --  fonts or of unknown objects not applied. The same as
+      --  FONTCONFIG_FILE=fonts.conf fc-pattern -c gives (without the
+      --  garbage and the cycle, which fontconfig refuses whole).
+      Expect ("sans-serif", "en",
+              "Alpha Sans(w),Beta Sans(w),sans-serif(s),Gamma Sans(w),Delta Sans(w)");
+      Expect ("Arial", "en",
+              "Arial(s),Liberation Sans(s),Alpha Sans(w),Beta Sans(w),sans-serif(w),Gamma Sans(w),Delta Sans(w)");
+      Expect ("Helvetica", "en",
+              "Nimbus Sans(s),Helvetica(s),Alpha Sans(w),Beta Sans(w),sans-serif(w),Gamma Sans(w),Delta Sans(w)");
+      Expect ("sans-serif", "ja,de",
+              "Alpha Sans(w),Beta Sans(w),Kana Sans(s),sans-serif(s),Gamma Sans(w),Delta Sans(w)");
+      Expect ("Times", "zh-tw",
+              "Times(s),Alpha Sans(w),Beta Sans(w),sans-serif(w),Gamma Sans(w),Delta Sans(w),Han Sans(w)");
+      Expect ("OldName", "en",
+              "New Name(s),Alpha Sans(w),Beta Sans(w),sans-serif(w),Gamma Sans(w),Delta Sans(w)");
+      Expect ("Cycle", "en",
+              "Once(w),Cycle(s),Alpha Sans(w),Beta Sans(w),sans-serif(w),Gamma Sans(w),Delta Sans(w)");
+      Assert (not Probe.Found (Fixture & "/garbage.conf"), "not well-formed: no configuration");
+      Assert (not Probe.Found (Fixture & "/none.conf"), "missing: no configuration");
+
+      --  The bounds, on configurations written here: an include chain
+      --  deeper than followed, a directory of more files than read, a file
+      --  larger than read, more rules than kept, an edit that would grow a
+      --  list past its bound.
+      if not Ada.Directories.Exists (Bounds) then
+         Ada.Directories.Create_Path (Bounds & "/many");
+      end if;
+      for I in 0 .. 40 loop
+         Write (Bounds & "/deep" & Image (I) & ".conf",
+                "<fontconfig><include>deep" & Image (I + 1) & ".conf</include></fontconfig>");
+      end loop;
+      Assert (Lines_In (Probe.Files (Bounds & "/deep0.conf")) = 17,
+              "includes followed 16 deep, read" & Lines_In (Probe.Files (Bounds & "/deep0.conf"))'Image);
+      for I in 1 .. 600 loop
+         Write (Bounds & "/many/" & [1 .. 4 - Image (I)'Length => '0'] & Image (I) & ".conf",
+                "<fontconfig><alias><family>a</family><prefer><family>b</family></prefer></alias></fontconfig>");
+      end loop;
+      Write (Bounds & "/many.conf", "<fontconfig><include>many</include></fontconfig>");
+      Assert (Lines_In (Probe.Files (Bounds & "/many.conf")) = 512,
+              "512 files read, got" & Lines_In (Probe.Files (Bounds & "/many.conf"))'Image);
+      declare
+         Rule  : constant String := "<alias><family>a</family><prefer><family>b</family></prefer></alias>";
+         Rules : Unbounded_String;
+         Wide  : Unbounded_String;
+      begin
+         for I in 1 .. 15_000 loop
+            Append (Rules, Rule);
+         end loop;
+         Write (Bounds & "/rules1.conf", "<fontconfig>" & To_String (Rules) & "</fontconfig>");
+         Write (Bounds & "/rules2.conf", "<fontconfig>" & To_String (Rules) & "</fontconfig>");
+         Write (Bounds & "/huge.conf", "<fontconfig>" & To_String (Rules) & To_String (Rules) & "</fontconfig>");
+         Write (Bounds & "/rules.conf",
+                "<fontconfig><include>rules1.conf</include><include>rules2.conf</include>"
+                & "<include>huge.conf</include></fontconfig>");
+         Assert (Probe.Rule_Count (Bounds & "/rules.conf") = 16_384,
+                 "rules kept to 16384, got" & Probe.Rule_Count (Bounds & "/rules.conf")'Image);
+         Assert (Lines_In (Probe.Files (Bounds & "/rules.conf")) = 3, "a file over 1 MiB is not read");
+         --  Ten rules each putting 1000 names before sans-serif.
+         for I in 1 .. 1_000 loop
+            Append (Wide, "<family>w" & Image (I) & "</family>");
+         end loop;
+         Rules := Null_Unbounded_String;
+         for I in 1 .. 10 loop
+            Append (Rules, "<alias><family>sans-serif</family><prefer>" & To_String (Wide) & "</prefer></alias>");
+         end loop;
+         Write (Bounds & "/wide.conf", "<fontconfig>" & To_String (Rules) & "</fontconfig>");
+         Assert (Ada.Strings.Fixed.Count (Probe.Substituted (Bounds & "/wide.conf", "sans-serif", "en"), ",") + 1
+                 = 4_001, "a list grows to 4096 values at most");
+      end;
+   end Test_Font_Config;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is
       Result : constant AUnit.Test_Suites.Access_Test_Suite := new AUnit.Test_Suites.Test_Suite;

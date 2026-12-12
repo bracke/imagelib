@@ -1,11 +1,14 @@
---  Fonts for SVG text, without fontconfig or FreeType: the font directories
---  of Linux, macOS and Windows scanned once per process (behind a protected
---  object, as decoding runs on background tasks), every face of every
---  TrueType, OpenType and collection file catalogued by its names, weight,
---  width, slant and Unicode ranges; a CSS family list matched to a face as
---  fontconfig would match it (the generic families and the common metric
---  aliases mapped to fonts usually installed), and the faces to try for a
---  character the chosen one lacks.
+--  Fonts for SVG text, without linking fontconfig or FreeType: the font
+--  directories fontconfig's configuration lists (Font_Config; a built-in
+--  configuration where there is none) scanned once per process, as
+--  fontconfig scans them (behind a protected object, as decoding runs on
+--  background tasks), every face of every TrueType, OpenType and collection
+--  file catalogued by its family names, weight, width, slant and revision,
+--  the languages it supports read from its character map when first asked;
+--  and a CSS family list matched to the faces in the order fontconfig's
+--  FcFontSort gives for the pattern the configuration's rules make of it,
+--  for the text's language (Languages), the first face for the text and the
+--  next ones for a character it lacks.
 --
 --  A face is opened through textrender (Textrender.Fonts), which reads its
 --  character map, metrics and outlines -- TrueType glyf quadratics, or CFF
@@ -32,7 +35,7 @@ private package Imagelib.Codecs.SVG.Fonts is
 
    No_Face : constant Face_Ref := (Ada.Strings.Unbounded.Null_Unbounded_String, 0);
 
-   --  The face best matching a font-family list.
+   --  The face best matching a font-family list, for text in the user's language.
    --
    --  @param Families The font-family value (names and generic families,
    --  comma-separated, quoted or not).
@@ -42,11 +45,12 @@ private package Imagelib.Codecs.SVG.Fonts is
    function Find (Families : String; Weight : Positive; Italic : Boolean) return Face_Ref;
 
    --  Candidates for a character the face found for a family list lacks,
-   --  best first, as fontconfig's sorted list orders them: the list's other
-   --  families, the generic sans-serif ones, fonts made for the character's
-   --  script, then every face whose Unicode ranges claim it, the nearest in
-   --  weight and slant first. Whether a candidate really has the character
-   --  is for its character map to say.
+   --  best first, as fontconfig's sorted list orders them for the
+   --  language Pango gives the character's run: the faces of the families
+   --  named, the first face supporting each of the pattern's languages,
+   --  then the faces of the families the configuration adds, then every
+   --  other face, each group by style. Whether a candidate really has the
+   --  character is for its character map to say.
    --
    --  @param Families The font-family value.
    --  @param Weight The font-weight.
@@ -56,6 +60,18 @@ private package Imagelib.Codecs.SVG.Fonts is
    --  @return The Nth candidate, or No_Face past the last.
    function Fallback (Families : String; Weight : Positive; Italic : Boolean; Code : Natural; Nth : Positive)
       return Face_Ref;
+
+   --  The first faces of the order Find and Fallback walk, for inspection
+   --  (and comparison with fc-match -s).
+   --
+   --  @param Families The font-family value.
+   --  @param Weight The font-weight.
+   --  @param Italic True for italic or oblique.
+   --  @param Language The pattern's language (a tag such as "ja").
+   --  @param Count How many faces.
+   --  @return A line for each face: its file, a space, its index.
+   function Candidates (Families : String; Weight : Positive; Italic : Boolean; Language : String; Count : Positive)
+      return String;
 
    --  The most candidates Fallback gives.
    Max_Fallbacks : constant := 24;

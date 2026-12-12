@@ -6,7 +6,8 @@ with Ada.Strings.Unbounded;
 --  comments, processing instructions, and a doctype whose internal subset is
 --  skipped except for simple general entities, which are honoured. It builds
 --  a tree of elements; character data is kept only where SVG needs it (the
---  text of a style element).
+--  text of a style element), or in every element when asked (for the other
+--  XML imagelib reads: fontconfig's configuration).
 --
 --  Namespaces are handled by prefix, as icon files use them: an element with
 --  no prefix or the "svg:" prefix is SVG, any other prefix is foreign
@@ -39,7 +40,10 @@ private package Imagelib.Codecs.SVG.XML is
    --  @param Ok False when the text is not well-formed or breaks a bound.
    --  @param Root_Only Stop once the root element's start tag is read (for
    --    its attributes alone).
-   procedure Parse (Text : String; Doc : out Document; Ok : out Boolean; Root_Only : Boolean := False);
+   --  @param All_Text Keep every element's character data, not only a style
+   --    element's (and make no #text nodes: a text element is not SVG's).
+   procedure Parse
+     (Text : String; Doc : out Document; Ok : out Boolean; Root_Only : Boolean := False; All_Text : Boolean := False);
 
    --  The root element.
    --
@@ -127,7 +131,8 @@ private package Imagelib.Codecs.SVG.XML is
    --  @return Its value, "" when absent.
    function Get (Doc : Document; N : Node_Id; Attribute : String) return String;
 
-   --  The character data of an element (kept for style elements only).
+   --  The character data of an element (kept for style elements only,
+   --  unless parsed with All_Text).
    --
    --  @param Doc The document.
    --  @param N The element.

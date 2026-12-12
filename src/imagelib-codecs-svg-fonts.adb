@@ -1,19 +1,22 @@
 with Ada.Characters.Handling;
 with Ada.Containers.Indefinite_Hashed_Maps;
-with Ada.Containers.Indefinite_Ordered_Maps;
+with Ada.Containers.Indefinite_Vectors;
 with Ada.Containers.Vectors;
 with Ada.Directories;
-with Ada.Environment_Variables;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Unchecked_Deallocation;
+
+with Imagelib.Codecs.SVG.Font_Config;
+with Imagelib.Codecs.SVG.Languages;
 
 package body Imagelib.Codecs.SVG.Fonts is
 
    use Ada.Strings.Unbounded;
    use type Textrender.Fonts.Load_Result;
    use type Textrender.Fonts.Outline_Format;
+   use type Languages.Language;
 
    --  The largest font file read.
    Max_File : constant := 256 * 1024 * 1024;
@@ -364,10 +367,21 @@ package body Imagelib.Codecs.SVG.Fonts is
       Weight : Natural := 400;
       Width  : Natural := 5;
       Style  : Slant := Slant_Upright;
+      --  The CJK language its code pages name alone.
+      Exclusive   : Languages.Language := Languages.No_Language;
+      --  The languages it supports, once its character map is read.
+      Langs       : Languages.Language_Set := Languages.No_Languages;
+      Langs_Known : Boolean := False;
+      --  Its revision (head's fontRevision), which fontconfig prefers the
+      --  higher of when all else is equal.
+      Version     : Natural := 0;
    end record;
 
    package Info_Vectors is new Ada.Containers.Vectors (Positive, Face_Info);
    package Ref_Maps is new Ada.Containers.Indefinite_Hashed_Maps (String, Face_Ref, Ada.Strings.Hash, "=");
+   package Index_Vectors is new Ada.Containers.Vectors (Positive, Positive);
+   package Order_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (String, Index_Vectors.Vector, Ada.Strings.Hash, "=", Index_Vectors."=");
 
    --  How many directory entries the scan visits, and how deep; how many
    --  faces of a collection it reads.
@@ -378,6 +392,11 @@ package body Imagelib.Codecs.SVG.Fonts is
    Max_Map_Reads   : constant := 400;
    --  The most fallback answers remembered.
    Max_Remembered  : constant := 4_096;
+   --  The most font orders remembered.
+   Max_Orders      : constant := 256;
+   --  How many faces an order reads the character maps of, for the
+   --  languages they support.
+   Max_Language_Reads : constant := 4_000;
 
    --  A family name folded as fontconfig compares them.
    function Fold (Name : String) return String is
@@ -393,50 +412,60 @@ package body Imagelib.Codecs.SVG.Fonts is
       return Result (1 .. Last);
    end Fold;
 
-   --  How well a face's weight meets the one asked for, as CSS orders
-   --  them: lower is better.
-   function Weight_Key (Target, Weight : Natural) return Natural is
+   --  An OpenType weight (usWeightClass, CSS font-weight) on fontconfig's
+   --  scale, in tenths, as FcWeightFromOpenTypeDouble maps it.
+   function Fontconfig_Weight (Weight : Natural) return Natural is
+      type Point is record
+         Open_Type, Fontconfig : Natural;
+      end record;
+      Map : constant array (Positive range <>) of Point :=
+        [(0, 0), (100, 0), (200, 400), (300, 500), (350, 550), (380, 750), (400, 800), (500, 1_000), (600, 1_800),
+         (700, 2_000), (800, 2_050), (900, 2_100), (1_000, 2_150)];
    begin
-      if Weight = Target then
-         return 0;
-      elsif Target in 400 .. 500 then
-         if Weight > Target and then Weight <= 500 then
-            return Weight - Target;
-         elsif Weight < Target then
-            return 1_000 + Target - Weight;
+      for I in Map'First + 1 .. Map'Last loop
+         if Weight <= Map (I).Open_Type then
+            return Map (I - 1).Fontconfig
+              + (Map (I).Fontconfig - Map (I - 1).Fontconfig) * (Weight - Map (I - 1).Open_Type)
+                / (Map (I).Open_Type - Map (I - 1).Open_Type);
          end if;
-         return 2_000 + Weight - Target;
-      elsif Target < 400 then
-         return (if Weight < Target then Target - Weight else 1_000 + Weight - Target);
-      end if;
-      return (if Weight > Target then Weight - Target else 1_000 + Target - Weight);
-   end Weight_Key;
+      end loop;
+      return 2_150;
+   end Fontconfig_Weight;
 
-   --  How well a face meets a style: lower is better.
+   --  How well a face meets a style, as fontconfig weighs it: the slant
+   --  (italic 100, oblique 110, roman 0) first, then the weight, then the
+   --  width, each by its distance on fontconfig's scales; lower is better.
    function Style_Score (F : Face_Info; Weight : Positive; Italic : Boolean) return Natural is
-      Style_Key : constant Natural :=
-        (if Italic then
-           (case F.Style is when Slant_Italic => 0, when Slant_Oblique => 1, when Slant_Upright => 2)
-         else
-           (case F.Style is when Slant_Upright => 0, when Slant_Oblique => 1, when Slant_Italic => 2));
+      Widths : constant array (1 .. 9) of Natural := [500, 625, 750, 875, 1_000, 1_125, 1_250, 1_500, 2_000];
+      Slant_Value : constant Natural :=
+        (case F.Style is when Slant_Upright => 0, when Slant_Italic => 100, when Slant_Oblique => 110);
    begin
-      return abs (F.Width - 5) * 100_000 + Style_Key * 10_000 + Weight_Key (Weight, F.Weight);
+      return abs (Slant_Value - (if Italic then 100 else 0)) * 10_000_000
+        + abs (Fontconfig_Weight (F.Weight) - Fontconfig_Weight (Weight)) * 1_000
+        + abs (Widths (Natural'Max (1, Natural'Min (9, F.Width))) - 1_000);
    end Style_Score;
 
    protected Catalogue is
       --  Must_Scan True for the one caller that scans; others wait for it.
       entry Claim (Must_Scan : out Boolean);
-      procedure Publish (Faces : Info_Vectors.Vector);
-      function Pick (Family : String; Weight : Positive; Italic : Boolean) return Face_Ref;
+      procedure Publish (Faces : Info_Vectors.Vector; Config : Font_Config.Configuration);
       function Count return Natural;
       function Item (I : Positive) return Face_Info;
+      --  A pattern as the configuration substitutes it.
+      function Substituted (P : Font_Config.Pattern) return Font_Config.Pattern;
+      procedure Set_Languages (I : Positive; Langs : Languages.Language_Set);
       function Recall (Key : String) return Face_Ref;
       procedure Remember (Key : String; Ref : Face_Ref);
+      function Has_Order (Key : String) return Boolean;
+      function Recall_Order (Key : String) return Index_Vectors.Vector;
+      procedure Remember_Order (Key : String; Order : Index_Vectors.Vector);
    private
-      Busy  : Boolean := False;
-      Done  : Boolean := False;
-      List  : Info_Vectors.Vector;
-      Known : Ref_Maps.Map;
+      Busy   : Boolean := False;
+      Done   : Boolean := False;
+      List   : Info_Vectors.Vector;
+      Rules  : Font_Config.Configuration;
+      Known  : Ref_Maps.Map;
+      Orders : Order_Maps.Map;
    end Catalogue;
 
    protected body Catalogue is
@@ -447,40 +476,30 @@ package body Imagelib.Codecs.SVG.Fonts is
          Busy := not Done;
       end Claim;
 
-      procedure Publish (Faces : Info_Vectors.Vector) is
+      procedure Publish (Faces : Info_Vectors.Vector; Config : Font_Config.Configuration) is
       begin
          List := Faces;
+         Rules := Config;
          Done := True;
          Busy := False;
       end Publish;
 
-      function Pick (Family : String; Weight : Positive; Italic : Boolean) return Face_Ref is
-         Key  : constant String := "|" & Family & "|";
-         Best : Natural := 0;
-         Best_Score : Natural := Natural'Last;
-      begin
-         for I in 1 .. List.Last_Index loop
-            declare
-               F : Face_Info renames List (I);
-            begin
-               if Ada.Strings.Fixed.Index (To_String (F.Names), Key) > 0 then
-                  declare
-                     Score : constant Natural := Style_Score (F, Weight, Italic);
-                  begin
-                     if Score < Best_Score then
-                        Best := I;
-                        Best_Score := Score;
-                     end if;
-                  end;
-               end if;
-            end;
-         end loop;
-         return (if Best = 0 then No_Face else (List (Best).Path, List (Best).Index));
-      end Pick;
-
       function Count return Natural is (Natural (List.Length));
 
       function Item (I : Positive) return Face_Info is (List (I));
+
+      function Substituted (P : Font_Config.Pattern) return Font_Config.Pattern is
+         Result : Font_Config.Pattern := P;
+      begin
+         Font_Config.Substitute (Rules, Result);
+         return Result;
+      end Substituted;
+
+      procedure Set_Languages (I : Positive; Langs : Languages.Language_Set) is
+      begin
+         List (I).Langs := Langs;
+         List (I).Langs_Known := True;
+      end Set_Languages;
 
       function Recall (Key : String) return Face_Ref is
         (if Known.Contains (Key) then Known.Element (Key) else (Null_Unbounded_String, Natural'Last));
@@ -491,6 +510,17 @@ package body Imagelib.Codecs.SVG.Fonts is
             Known.Include (Key, Ref);
          end if;
       end Remember;
+
+      function Has_Order (Key : String) return Boolean is (Orders.Contains (Key));
+
+      function Recall_Order (Key : String) return Index_Vectors.Vector is (Orders.Element (Key));
+
+      procedure Remember_Order (Key : String; Order : Index_Vectors.Vector) is
+      begin
+         if Natural (Orders.Length) < Max_Orders then
+            Orders.Include (Key, Order);
+         end if;
+      end Remember_Order;
 
    end Catalogue;
 
@@ -564,11 +594,21 @@ package body Imagelib.Codecs.SVG.Fonts is
                           and then Has (Names, At_Text, Length)
                         then
                            if Wide then
+                              --  UTF-16 as UTF-8 (a lone surrogate left out).
                               for K in 0 .. Length / 2 - 1 loop
                                  declare
                                     C : constant Natural := U16 (Names, At_Text + 2 * K);
                                  begin
-                                    Append (Name, (if C < 128 then Character'Val (C) else '?'));
+                                    if C < 16#80# then
+                                       Append (Name, Character'Val (C));
+                                    elsif C < 16#800# then
+                                       Append (Name, Character'Val (16#C0# + C / 64));
+                                       Append (Name, Character'Val (16#80# + C mod 64));
+                                    elsif C not in 16#D800# .. 16#DFFF# then
+                                       Append (Name, Character'Val (16#E0# + C / 4096));
+                                       Append (Name, Character'Val (16#80# + (C / 64) mod 64));
+                                       Append (Name, Character'Val (16#80# + C mod 64));
+                                    end if;
                                  end;
                               end loop;
                            else
@@ -594,10 +634,15 @@ package body Imagelib.Codecs.SVG.Fonts is
                   end loop;
                end;
                if OS2_Length >= 64 then
-                  Read_Part (Names, Path, OS2_At, 64);
+                  Read_Part (Names, Path, OS2_At, Natural'Min (OS2_Length, 86));
                   declare
                      Selection : constant Natural := U16 (Names, OS2_At + 62);
                   begin
+                     --  The code pages (version 1 on), for the CJK language
+                     --  they may name alone.
+                     if OS2_Length >= 86 and then U16 (Names, OS2_At) >= 1 then
+                        Info.Exclusive := Languages.Exclusive_Of (U16 (Names, OS2_At + 78));
+                     end if;
                      Info.Weight := Natural'Max (1, Natural'Min (1_000, U16 (Names, OS2_At + 4)));
                      Info.Width := Natural'Max (1, Natural'Min (9, U16 (Names, OS2_At + 6)));
                      if Selection mod 2 = 1 then
@@ -619,6 +664,10 @@ package body Imagelib.Codecs.SVG.Fonts is
                      end if;
                   end;
                end if;
+               if Head_At > 0 then
+                  Read_Part (Names, Path, Head_At, 8);
+                  Info.Version := U32 (Names, Head_At + 4);
+               end if;
                if Length (Info.Names) > 1 then
                   Info.Path := To_Unbounded_String (Path);
                   Info.Index := Index;
@@ -632,14 +681,24 @@ package body Imagelib.Codecs.SVG.Fonts is
          null;
    end Read_Faces;
 
-   --  Scan the font directories.
-   procedure Scan (Faces : in out Info_Vectors.Vector) is
+   --  Scan the font directories as fontconfig does: each directory's
+   --  entries in name order, its subdirectories after every directory
+   --  listed before them (breadth first), each directory once.
+   procedure Scan (Directories : Font_Config.String_Vectors.Vector; Faces : in out Info_Vectors.Vector) is
       use Ada.Directories;
-      package Env renames Ada.Environment_Variables;
 
+      type Pending is record
+         Path  : Unbounded_String;
+         Depth : Natural;
+      end record;
+      package Pending_Vectors is new Ada.Containers.Vectors (Positive, Pending);
+      package Name_Vectors is new Ada.Containers.Indefinite_Vectors (Positive, String);
+      package Name_Sorting is new Name_Vectors.Generic_Sorting;
+
+      Queue   : Pending_Vectors.Vector;
+      Seen    : Ref_Maps.Map;
+      Next    : Positive := 1;
       Visited : Natural := 0;
-
-      function Value (Name : String) return String is (if Env.Exists (Name) then Env.Value (Name) else "");
 
       function Is_Font (Name : String) return Boolean is
          Lower : constant String := Ada.Characters.Handling.To_Lower (Name);
@@ -648,15 +707,25 @@ package body Imagelib.Codecs.SVG.Fonts is
            and then Lower (Lower'Last - 3 .. Lower'Last) in ".ttf" | ".otf" | ".ttc" | ".otc";
       end Is_Font;
 
+      procedure Add (Dir : String; Depth : Natural) is
+      begin
+         if Depth <= Max_Depth and then Dir /= "" and then Exists (Dir) and then Kind (Dir) = Directory
+           and then not Seen.Contains (Full_Name (Dir))
+         then
+            Seen.Insert (Full_Name (Dir), No_Face);
+            Queue.Append (Pending'(To_Unbounded_String (Full_Name (Dir)), Depth));
+         end if;
+      exception
+         when others =>
+            null;
+      end Add;
+
       procedure Walk (Dir : String; Depth : Natural) is
          Search : Search_Type;
          Item   : Directory_Entry_Type;
+         Files  : Name_Vectors.Vector;
+         Subdirectories : Name_Vectors.Vector;
       begin
-         if Depth > Max_Depth or else Visited >= Max_Entries or else Dir = "" or else not Exists (Dir)
-           or else Kind (Dir) /= Directory
-         then
-            return;
-         end if;
          Start_Search (Search, Dir, "", [Directory => True, Ordinary_File => True, Special_File => False]);
          while More_Entries (Search) and then Visited < Max_Entries loop
             Get_Next_Entry (Search, Item);
@@ -666,300 +735,389 @@ package body Imagelib.Codecs.SVG.Fonts is
             begin
                if Kind (Item) = Directory then
                   if Name /= "." and then Name /= ".." then
-                     Walk (Full_Name (Item), Depth + 1);
+                     Subdirectories.Append (Full_Name (Item));
                   end if;
                elsif Is_Font (Name) then
-                  Read_Faces (Full_Name (Item), Faces);
+                  Files.Append (Full_Name (Item));
                end if;
+            exception
+               when others =>
+                  null;
             end;
          end loop;
          End_Search (Search);
+         Name_Sorting.Sort (Files);
+         Name_Sorting.Sort (Subdirectories);
+         for File of Files loop
+            Read_Faces (File, Faces);
+         end loop;
+         for Subdirectory of Subdirectories loop
+            Add (Subdirectory, Depth + 1);
+         end loop;
       exception
          when others =>
             null;
       end Walk;
-
-      Home : constant String := Value ("HOME");
-      Data : constant String := Value ("XDG_DATA_HOME");
    begin
-      --  The user's fonts where fontconfig looks for them.
-      if Data /= "" then
-         Walk (Data & "/fonts", 0);
-      elsif Home /= "" then
-         Walk (Home & "/.local/share/fonts", 0);
-      end if;
-      if Home /= "" then
-         Walk (Home & "/.fonts", 0);
-         Walk (Home & "/Library/Fonts", 0);
-      end if;
-      Walk ("/usr/share/fonts", 0);
-      Walk ("/usr/local/share/fonts", 0);
-      Walk ("/System/Library/Fonts", 0);
-      Walk ("/Library/Fonts", 0);
-      if Value ("WINDIR") /= "" then
-         Walk (Value ("WINDIR") & "\Fonts", 0);
-      end if;
+      for Dir of Directories loop
+         Add (Dir, 0);
+      end loop;
+      while Next <= Queue.Last_Index and then Visited < Max_Entries loop
+         declare
+            --  Copied, as walking it adds to the queue.
+            Item : constant Pending := Queue.Element (Next);
+         begin
+            Walk (To_String (Item.Path), Item.Depth);
+         end;
+         Next := Next + 1;
+      end loop;
    end Scan;
 
    procedure Ensure_Scanned is
-      Must  : Boolean;
-      Faces : Info_Vectors.Vector;
+      Must   : Boolean;
+      Faces  : Info_Vectors.Vector;
+      Config : Font_Config.Configuration;
    begin
       Catalogue.Claim (Must);
       if Must then
          begin
-            Scan (Faces);
+            Font_Config.Load (Config, Font_Config.Main_File);
+            if not Font_Config.Found (Config) then
+               Font_Config.Load_Built_In (Config);
+            end if;
+            Scan (Font_Config.Directories (Config), Faces);
          exception
             when others =>
                null;
          end;
-         Catalogue.Publish (Faces);
+         Catalogue.Publish (Faces, Config);
       end if;
    end Ensure_Scanned;
 
-   --  Name lists: folded names, each followed by a bar.
-   Sans  : constant String :=
-     "notosans|dejavusans|verdana|arial|liberationsans|arimo|nimbussans|nimbussansl|helvetica|opensans|"
-     & "cantarell|ubuntu|droidsans|segoeui|freesans|";
-   Serif : constant String :=
-     "notoserif|dejavuserif|timesnewroman|liberationserif|tinos|nimbusroman|nimbusromanno9l|times|georgia|"
-     & "droidserif|freeserif|";
-   Mono  : constant String :=
-     "dejavusansmono|notosansmono|notomono|liberationmono|cousine|nimbusmonops|couriernew|courier|consolas|"
-     & "menlo|ubuntumono|droidsansmono|freemono|";
-
-   --  The faces a family name may be met by, in order: a generic family's
-   --  list, or the name and the fonts metric-compatible with it.
-   function Candidates (Name : String) return String is
-      Key : constant String := Fold (Name);
-   begin
-      if Name in "sans-serif" | "sans" | "system-ui" | "cursive" | "fantasy" then
-         return Sans;
-      elsif Name = "serif" then
-         return Serif;
-      elsif Name in "monospace" | "mono" then
-         return Mono;
-      elsif Key = "arial" then
-         return Key & "|liberationsans|arimo|nimbussans|";
-      elsif Key = "helvetica" then
-         return Key & "|nimbussans|nimbussansl|liberationsans|arimo|";
-      elsif Key = "timesnewroman" then
-         return Key & "|liberationserif|tinos|nimbusroman|";
-      elsif Key = "times" then
-         return Key & "|nimbusroman|nimbusromanno9l|liberationserif|tinos|";
-      elsif Key = "couriernew" then
-         return Key & "|liberationmono|cousine|nimbusmonops|";
-      elsif Key = "courier" then
-         return Key & "|nimbusmonops|nimbusmonol|liberationmono|cousine|";
-      elsif Key = "bitstreamverasans" then
-         return Key & "|dejavusans|";
-      elsif Key = "bitstreamveraserif" then
-         return Key & "|dejavuserif|";
-      elsif Key = "bitstreamverasansmono" then
-         return Key & "|dejavusansmono|";
-      elsif Key = "calibri" then
-         return Key & "|carlito|";
-      elsif Key = "cambria" then
-         return Key & "|caladea|";
-      end if;
-      return Key & "|";
-   end Candidates;
-
-   --  Call Each for every face a name list names, in order, the best of
-   --  each family for the style; stop when it says so.
-   procedure For_Each_Of
-     (List : String; Weight : Positive; Italic : Boolean; Each : not null access procedure (Ref : Face_Ref;
-                                                                                            Stop : out Boolean))
-   is
-      Start : Positive := List'First;
-      Stop  : Boolean := False;
-   begin
-      for I in List'Range loop
-         if List (I) = '|' then
-            if I > Start then
-               declare
-                  Ref : constant Face_Ref := Catalogue.Pick (List (Start .. I - 1), Weight, Italic);
-               begin
-                  if Ref /= No_Face then
-                     Each (Ref, Stop);
-                     exit when Stop;
-                  end if;
-               end;
-            end if;
-            Start := I + 1;
-         end if;
-      end loop;
-   end For_Each_Of;
-
-   --  The first face of a name list that is installed.
-   function First_Of (List : String; Weight : Positive; Italic : Boolean) return Face_Ref is
-      Found : Face_Ref := No_Face;
-
-      procedure Take (Ref : Face_Ref; Stop : out Boolean) is
-      begin
-         Found := Ref;
-         Stop := True;
-      end Take;
-   begin
-      For_Each_Of (List, Weight, Italic, Take'Access);
-      return Found;
-   end First_Of;
-
-   --  The names of a family list, each as Candidates expands it.
-   function Expanded (Families : String) return String is
-      Result : Unbounded_String;
-      First  : Positive := Families'First;
-   begin
-      while First <= Families'Last loop
-         declare
-            Comma : Natural := Ada.Strings.Fixed.Index (Families (First .. Families'Last), ",");
-         begin
-            if Comma = 0 then
-               Comma := Families'Last + 1;
-            end if;
-            declare
-               Name : constant String :=
-                 Ada.Characters.Handling.To_Lower
-                   (Ada.Strings.Fixed.Trim (Families (First .. Comma - 1), Ada.Strings.Both));
-               Bare : constant String :=
-                 (if Name'Length >= 2 and then Name (Name'First) in '"' | ''' then
-                     Name (Name'First + 1 .. Name'Last - 1) else Name);
-            begin
-               if Bare'Length > 0 then
-                  Append (Result, Candidates (Bare));
-               end if;
-            end;
-            First := Comma + 1;
-         end;
-      end loop;
-      return To_String (Result);
-   end Expanded;
-
-   function Find (Families : String; Weight : Positive; Italic : Boolean) return Face_Ref is
-      Found : Face_Ref;
-   begin
-      Ensure_Scanned;
-      Found := First_Of (Expanded (Families), Weight, Italic);
-      --  Unknown families, as fontconfig has them: the default sans-serif.
-      return (if Found /= No_Face then Found else First_Of (Sans, Weight, Italic));
-   exception
-      when others =>
-         return No_Face;
-   end Find;
-
-   --  The fonts made for a character's script, as fontconfig's
-   --  configuration prefers them.
-   function Script_Fonts (Code : Natural; Serif : Boolean) return String is
-   begin
-      case Code is
-         when 16#0600# .. 16#06FF# | 16#0750# .. 16#077F# | 16#0870# .. 16#08FF# | 16#FB50# .. 16#FDFF#
-            | 16#FE70# .. 16#FEFF# =>
-            return (if Serif then "notonaskharabic|notonaskharabicui|notoserifarabic|" else "")
-              & "notosansarabicui|notosansarabic|notonaskharabicui|notonaskharabic|notokufiarabic|dejavusans|"
-              & "kacstone|kacstbook|amiri|scheherazade|freeserif|";
-         when 16#0590# .. 16#05FF# | 16#FB1D# .. 16#FB4F# =>
-            return (if Serif then "notoserifhebrew|" else "")
-              & "notosanshebrew|notoserifhebrew|dejavusans|freesans|culmus|";
-         when 16#0900# .. 16#097F# =>
-            return "notosansdevanagari|lohitdevanagari|freesans|";
-         when 16#0E00# .. 16#0E7F# =>
-            return "notosansthai|notosansthaiui|tlwgtypist|freeserif|";
-         when 16#1100# .. 16#11FF# | 16#2E80# .. 16#9FFF# | 16#A960# .. 16#A97F# | 16#AC00# .. 16#D7FF#
-            | 16#F900# .. 16#FAFF# | 16#FE30# .. 16#FE4F# | 16#FF00# .. 16#FFEF# | 16#20000# .. 16#3FFFF# =>
-            return (if Serif then "notoserifcjkjp|notoserifcjksc|notoserifcjk|sourcehanserif|" else "")
-              & "notosanscjkjp|notosanscjksc|notosanscjktc|notosanscjkkr|notosanscjkhk|notosanscjk|"
-              & "sourcehansans|droidsansfallback|wenquanyizenhei|wenquanyimicrohei|";
-         when others =>
-            return "dejavusans|freesans|freeserif|";
-      end case;
-   end Script_Fonts;
-
-   --  Whether a face's character map has a character, reading the map
-   --  alone.
-   function Covers (Ref : Face_Ref; Code : Natural) return Boolean is
+   --  A face's character map, read alone.
+   procedure Read_Map (Ref : Face_Ref; Map : in out Part; Ok : out Boolean) is
       Path   : constant String := To_String (Ref.Path);
       Header : Part;
       Dir    : Part;
-      Map    : Part;
       Base   : Natural;
       Cmap, Length : Natural;
    begin
+      Ok := False;
       Read_Part (Header, Path, 0, 16);
       if U8 (Header, 0) = Character'Pos ('t') and then U8 (Header, 1) = Character'Pos ('t') then
          Read_Part (Header, Path, 0, 12 + 4 * Natural'Min (Ref.Index + 1, Max_Collection));
       end if;
       Base := Face_Base (Header, Ref.Index);
       if Base = Natural'Last then
-         return False;
+         return;
       end if;
       Read_Part (Dir, Path, Base, 12);
       Read_Part (Dir, Path, Base, 12 + 16 * Natural'Min (U16 (Dir, Base + 4), 512));
       Find_Table (Dir, Base, "cmap", Cmap, Length);
       if Length = 0 then
-         return False;
+         return;
       end if;
       Read_Part (Map, Path, Cmap, Natural'Min (Length, 16 * 1024 * 1024));
       Choose_Map (Map, Cmap);
-      return Maps (Map, Code);
+      Ok := True;
+   exception
+      when others =>
+         Ok := False;
+   end Read_Map;
+
+   --  Whether a face's character map has a character.
+   function Covers (Ref : Face_Ref; Code : Natural) return Boolean is
+      Map : Part;
+      Ok  : Boolean;
+   begin
+      Read_Map (Ref, Map, Ok);
+      return Ok and then Maps (Map, Code);
    exception
       when others =>
          return False;
    end Covers;
 
-   --  The folded names of a family list, each followed by a bar, generic
-   --  ones as written.
-   function Expanded_Names (Families : String) return String is
-      Result : Unbounded_String;
-      First  : Positive := Families'First;
+   --  The languages a face supports, from its character map.
+   function Languages_Of (Info : Face_Info) return Languages.Language_Set is
+      Map : Part;
+      Ok  : Boolean;
+
+      function Has (Code : Natural) return Boolean is (Maps (Map, Code));
    begin
-      while First <= Families'Last loop
-         declare
-            Comma : Natural := Ada.Strings.Fixed.Index (Families (First .. Families'Last), ",");
-         begin
-            if Comma = 0 then
-               Comma := Families'Last + 1;
-            end if;
+      Read_Map ((Info.Path, Info.Index), Map, Ok);
+      return (if Ok then Languages.Supported (Has'Access, Info.Exclusive) else Languages.No_Languages);
+   exception
+      when others =>
+         return Languages.No_Languages;
+   end Languages_Of;
+
+   --  The most languages of a pattern weighed.
+   Max_Pattern_Languages : constant := 16;
+
+   --  Every face, in the order fontconfig's FcFontSort gives for a pattern
+   --  of a family list, a style and a language (with the languages
+   --  fontconfig adds), substituted by the configuration's rules: first the
+   --  faces of the families bound strongly, by their place in the list;
+   --  then, for each of the pattern's languages, the first face that
+   --  supports it, in the order of the language's place, family and style
+   --  (FcFontSetSort lets one face satisfy a language, and weighs the
+   --  others' languages no more); then the rest by their families' places
+   --  in the weakly bound list; each of these by style, then as scanned.
+   function Order (Families : String; Weight : Positive; Italic : Boolean; Language : String)
+     return Index_Vectors.Vector
+   is
+      Key  : constant String := Families & "|" & Weight'Image & Italic'Image & "|" & Language;
+      None : constant Natural := Natural'Last;
+      P    : Font_Config.Pattern;
+   begin
+      if Catalogue.Has_Order (Key) then
+         return Catalogue.Recall_Order (Key);
+      end if;
+      --  The family list, bound strongly, and the languages.
+      declare
+         First : Positive := Families'First;
+      begin
+         while First <= Families'Last loop
             declare
-               Name : constant String :=
-                 Ada.Characters.Handling.To_Lower
-                   (Ada.Strings.Fixed.Trim (Families (First .. Comma - 1), Ada.Strings.Both));
-               Bare : constant String :=
-                 (if Name'Length >= 2 and then Name (Name'First) in '"' | ''' then
-                     Name (Name'First + 1 .. Name'Last - 1) else Name);
+               Comma : Natural := Ada.Strings.Fixed.Index (Families (First .. Families'Last), ",");
             begin
-               if Bare in "serif" | "monospace" | "sans-serif" then
-                  Append (Result, Bare & "|");
-               elsif Bare'Length > 0 then
-                  Append (Result, Fold (Bare) & "|");
+               if Comma = 0 then
+                  Comma := Families'Last + 1;
                end if;
+               declare
+                  Name : constant String := Ada.Strings.Fixed.Trim (Families (First .. Comma - 1), Ada.Strings.Both);
+                  Bare : constant String :=
+                    (if Name'Length >= 2 and then Name (Name'First) in '"' | ''' then
+                        Name (Name'First + 1 .. Name'Last - 1) else Name);
+               begin
+                  if Bare'Length > 0 and then Natural (P.Families.Length) < Font_Config.Max_Values then
+                     P.Families.Append (Font_Config.Value'(To_Unbounded_String (Bare), True));
+                  end if;
+               end;
+               First := Comma + 1;
             end;
-            First := Comma + 1;
+         end loop;
+      end;
+      P.Languages.Append (Font_Config.Value'(To_Unbounded_String (Language), True));
+      declare
+         Added : constant String := Languages.Configured_Languages;
+         First : Positive := Added'First;
+      begin
+         for I in Added'Range loop
+            if Added (I) = ':' or else I = Added'Last then
+               declare
+                  Tag : constant String := Added (First .. (if Added (I) = ':' then I - 1 else I));
+               begin
+                  if Tag /= "" then
+                     P.Languages.Append (Font_Config.Value'(To_Unbounded_String (Tag), False));
+                  end if;
+               end;
+               First := I + 1;
+            end if;
+         end loop;
+      end;
+      P := Catalogue.Substituted (P);
+
+      declare
+         type Position is record
+            Strong, Weak : Natural := None;
+         end record;
+         package Position_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+           (String, Position, Ada.Strings.Hash, "=");
+
+         type Face_Key is record
+            Strong, Weak, Style : Natural := None;
+            Version             : Natural := 0;
+            --  The language score before and after the languages are
+            --  satisfied.
+            Level, Score        : Natural := 10_000;
+            Read                : Boolean := False;
+            Langs               : Languages.Language_Set := Languages.No_Languages;
+         end record;
+
+         Count     : constant Natural := Catalogue.Count;
+         Positions : Position_Maps.Map;
+         Keys      : array (1 .. Count) of Face_Key;
+         Wanted    : array (1 .. Max_Pattern_Languages) of Languages.Language := [others => Languages.No_Language];
+         Exact     : array (1 .. Max_Pattern_Languages) of Boolean := [others => True];
+         Satisfied : array (1 .. Max_Pattern_Languages) of Boolean := [others => True];
+         Reads     : Natural := 0;
+         Result    : Index_Vectors.Vector;
+
+         --  The languages a face supports, read once.
+         procedure Ensure_Languages (I : Positive) is
+            Info : Face_Info;
+         begin
+            if Keys (I).Read then
+               return;
+            end if;
+            Keys (I).Read := True;
+            Info := Catalogue.Item (I);
+            if Info.Langs_Known then
+               Keys (I).Langs := Info.Langs;
+            elsif Reads < Max_Language_Reads then
+               Reads := Reads + 1;
+               Keys (I).Langs := Languages_Of (Info);
+               Catalogue.Set_Languages (I, Keys (I).Langs);
+            end if;
+            Keys (I).Level := 2_000;
+            for J in Wanted'Range loop
+               if Wanted (J) /= Languages.No_Language and then Keys (I).Langs (Wanted (J)) then
+                  Keys (I).Level := Natural'Min (Keys (I).Level, (if Exact (J) then 0 else 1_000) + 100 * (J - 1));
+               end if;
+            end loop;
+         end Ensure_Languages;
+
+         function Before_Base (L, R : Positive) return Boolean is
+           (Keys (L).Strong < Keys (R).Strong
+            or else (Keys (L).Strong = Keys (R).Strong
+                     and then (Keys (L).Weak < Keys (R).Weak
+                               or else (Keys (L).Weak = Keys (R).Weak
+                                        and then (Keys (L).Style < Keys (R).Style
+                                                  or else (Keys (L).Style = Keys (R).Style
+                                                           and then (Keys (L).Version > Keys (R).Version
+                                                                     or else (Keys (L).Version = Keys (R).Version
+                                                                              and then L < R))))))));
+
+         function Before_Final (L, R : Positive) return Boolean is
+           (Keys (L).Strong < Keys (R).Strong
+            or else (Keys (L).Strong = Keys (R).Strong
+                     and then (Keys (L).Score < Keys (R).Score
+                               or else (Keys (L).Score = Keys (R).Score and then Before_Base (L, R)))));
+
+         package Base_Sorting is new Index_Vectors.Generic_Sorting (Before_Base);
+         package Final_Sorting is new Index_Vectors.Generic_Sorting (Before_Final);
+
+         function All_Satisfied return Boolean is (for all S of Satisfied => S);
+      begin
+         --  Each family's first places among the strong and the weak values.
+         for I in 1 .. P.Families.Last_Index loop
+            declare
+               Name : constant String := Fold (To_String (P.Families (I).Text));
+               Pos  : Position := (if Positions.Contains (Name) then Positions.Element (Name) else (None, None));
+            begin
+               if P.Families (I).Strong then
+                  Pos.Strong := Natural'Min (Pos.Strong, I);
+               else
+                  Pos.Weak := Natural'Min (Pos.Weak, I);
+               end if;
+               Positions.Include (Name, Pos);
+            end;
+         end loop;
+         for J in 1 .. Natural'Min (P.Languages.Last_Index, Max_Pattern_Languages) loop
+            Languages.Lookup (To_String (P.Languages (J).Text), Wanted (J), Exact (J));
+            Satisfied (J) := Wanted (J) = Languages.No_Language;
+         end loop;
+         for I in Keys'Range loop
+            declare
+               Info  : constant Face_Info := Catalogue.Item (I);
+               Names : constant String := To_String (Info.Names);
+               Start : Positive := Names'First + 1;
+            begin
+               Keys (I).Style := Style_Score (Info, Weight, Italic);
+               Keys (I).Version := Info.Version;
+               for K in Start .. Names'Last loop
+                  if Names (K) = '|' then
+                     if K > Start and then Positions.Contains (Names (Start .. K - 1)) then
+                        declare
+                           Pos : constant Position := Positions.Element (Names (Start .. K - 1));
+                        begin
+                           Keys (I).Strong := Natural'Min (Keys (I).Strong, Pos.Strong);
+                           Keys (I).Weak := Natural'Min (Keys (I).Weak, Pos.Weak);
+                        end;
+                     end if;
+                     Start := K + 1;
+                  end if;
+               end loop;
+               Result.Append (I);
+            end;
+         end loop;
+         Base_Sorting.Sort (Result);
+         --  The faces that satisfy the languages: in each group of equal
+         --  strong place, the faces in the order of their language score
+         --  (a pass for each score a language can give, read lazily), the
+         --  first that supports a language still unsatisfied satisfying it.
+         declare
+            Group : Positive := 1;
+         begin
+            while Group <= Result.Last_Index and then not All_Satisfied loop
+               declare
+                  Last : Positive := Group;
+               begin
+                  while Last < Result.Last_Index and then Keys (Result (Last + 1)).Strong = Keys (Result (Group)).Strong
+                  loop
+                     Last := Last + 1;
+                  end loop;
+                  Levels :
+                  for Territory in Boolean loop
+                     for J in Wanted'Range loop
+                        for K in Group .. Last loop
+                           exit Levels when All_Satisfied;
+                           declare
+                              I : constant Positive := Result (K);
+                           begin
+                              Ensure_Languages (I);
+                              if Keys (I).Level = (if Territory then 1_000 else 0) + 100 * (J - 1) then
+                                 for S in Wanted'Range loop
+                                    if not Satisfied (S) and then Keys (I).Langs (Wanted (S)) then
+                                       Satisfied (S) := True;
+                                       Keys (I).Score := Keys (I).Level;
+                                       exit;
+                                    end if;
+                                 end loop;
+                              end if;
+                           end;
+                        end loop;
+                     end loop;
+                  end loop Levels;
+                  Group := Last + 1;
+               end;
+            end loop;
+         end;
+         Final_Sorting.Sort (Result);
+         Catalogue.Remember_Order (Key, Result);
+         return Result;
+      end;
+   end Order;
+
+   function Candidates (Families : String; Weight : Positive; Italic : Boolean; Language : String; Count : Positive)
+      return String
+   is
+      Result : Unbounded_String;
+      Listed : Natural := 0;
+   begin
+      Ensure_Scanned;
+      for I of Order (Families, Weight, Italic, Language) loop
+         exit when Listed = Count;
+         Listed := Listed + 1;
+         declare
+            Info : constant Face_Info := Catalogue.Item (I);
+         begin
+            Append (Result, To_String (Info.Path) & Info.Index'Image & ASCII.LF);
          end;
       end loop;
       return To_String (Result);
-   end Expanded_Names;
+   end Candidates;
 
-   --  Whether a bar-separated list of names (starting with a bar) has one
-   --  of List's names.
-   function Listed (Names, List : String) return Boolean is
-      Start : Positive := List'First;
+   function Find (Families : String; Weight : Positive; Italic : Boolean) return Face_Ref is
    begin
-      for I in List'Range loop
-         if List (I) = '|' then
-            if I > Start and then Ada.Strings.Fixed.Index (Names, "|" & List (Start .. I - 1) & "|") > 0 then
-               return True;
-            end if;
-            Start := I + 1;
+      Ensure_Scanned;
+      declare
+         Faces : constant Index_Vectors.Vector := Order (Families, Weight, Italic, Languages.Default_Language);
+      begin
+         if Faces.Is_Empty then
+            return No_Face;
          end if;
-      end loop;
-      return False;
-   end Listed;
-
-   --  The families fontconfig classifies as serif (45-latin.conf).
-   Serif_Classified : constant String :=
-     "dejavuserif|timesnewroman|liberationserif|tinos|nimbusroman|nimbusromanno9l|times|georgia|droidserif|"
-     & "freeserif|bitstreamveraserif|c059|p052|urwbookman|centuryschoolbook|palatino|bookman|garamond|"
-     & "cambria|caladea|";
+         declare
+            Info : constant Face_Info := Catalogue.Item (Faces.First_Element);
+         begin
+            return (Info.Path, Info.Index);
+         end;
+      end;
+   exception
+      when others =>
+         return No_Face;
+   end Find;
 
    function Fallback (Families : String; Weight : Positive; Italic : Boolean; Code : Natural; Nth : Positive)
       return Face_Ref
@@ -969,35 +1127,6 @@ package body Imagelib.Codecs.SVG.Fonts is
       Found : Face_Ref := No_Face;
       Seen  : Natural := 0;
       Reads : Natural := 0;
-
-      --  Count a face that has the character; stop at the Nth.
-      procedure Try (Ref : Face_Ref; Stop : out Boolean) is
-      begin
-         Stop := False;
-         if Reads >= Max_Map_Reads then
-            Stop := True;
-            return;
-         end if;
-         Reads := Reads + 1;
-         if Covers (Ref, Code) then
-            Seen := Seen + 1;
-            if Seen = Nth then
-               Found := Ref;
-               Stop := True;
-            end if;
-         end if;
-      end Try;
-
-      --  The generic family a list falls back on, as fontconfig's
-      --  configuration has it: the generic named, or the one of a family
-      --  it classifies; sans-serif for the rest (Noto Serif among them).
-      Folded_List : constant String := "|" & Expanded_Names (Families);
-      Generic_List : constant String :=
-        (if Ada.Strings.Fixed.Index (Folded_List, "|monospace|") > 0 or else Listed (Folded_List, Mono) then Mono
-         elsif Ada.Strings.Fixed.Index (Folded_List, "|serif|") > 0 or else Listed (Folded_List, Serif_Classified)
-         then Serif
-         else Sans);
-      Stop : Boolean := False;
    begin
       if Known.Index /= Natural'Last then
          return Known;
@@ -1006,156 +1135,22 @@ package body Imagelib.Codecs.SVG.Fonts is
       if Nth > Max_Fallbacks then
          return No_Face;
       end if;
-      --  The same face may come up under several names: each counts once,
-      --  as the first list it is met in has it.
-      declare
-         Tried : Ref_Maps.Map;
-
-         procedure Once (Ref : Face_Ref; Stop : out Boolean) is
-            Id : constant String := To_String (Ref.Path) & Ref.Index'Image;
+      for I of Order (Families, Weight, Italic, Languages.Run_Language (Code)) loop
+         exit when Reads >= Max_Map_Reads;
+         Reads := Reads + 1;
+         declare
+            Info : constant Face_Info := Catalogue.Item (I);
+            Ref  : constant Face_Ref := (Info.Path, Info.Index);
          begin
-            Stop := False;
-            if not Tried.Contains (Id) then
-               Tried.Insert (Id, Ref);
-               Try (Ref, Stop);
-            end if;
-         end Once;
-         --  The first installed name of a list.
-         function Primary (List : String) return String is
-            Start : Positive := List'First;
-         begin
-            for I in List'Range loop
-               if List (I) = '|' then
-                  if I > Start and then Catalogue.Pick (List (Start .. I - 1), Weight, Italic) /= No_Face then
-                     return List (Start .. I - 1);
-                  end if;
-                  Start := I + 1;
+            if Covers (Ref, Code) then
+               Seen := Seen + 1;
+               if Seen = Nth then
+                  Found := Ref;
+                  exit;
                end if;
-            end loop;
-            return "";
-         end Primary;
-
-         --  A family's sub-families (Noto Sans: Noto Sans Arabic UI, Noto
-         --  Sans Hebrew and so on), alphabetically, as fontconfig's Noto
-         --  configuration lists them after it: each family's best face.
-         procedure Siblings (Name : String) is
-            type Choice is record
-               Item  : Positive;
-               Score : Natural;
-            end record;
-            package Choice_Maps is new Ada.Containers.Indefinite_Ordered_Maps (String, Choice);
-            Families_Of : Choice_Maps.Map;
-         begin
-            if Name = "" then
-               return;
             end if;
-            for I in 1 .. Catalogue.Count loop
-               declare
-                  Info  : constant Face_Info := Catalogue.Item (I);
-                  Names : constant String := To_String (Info.Names);
-                  At_N  : constant Natural := Ada.Strings.Fixed.Index (Names, "|" & Name);
-               begin
-                  if At_N > 0 then
-                     declare
-                        Stop_At : constant Natural :=
-                          Ada.Strings.Fixed.Index (Names (At_N + 1 .. Names'Last), "|");
-                        Family  : constant String :=
-                          Names (At_N + 1 .. (if Stop_At = 0 then Names'Last else Stop_At - 1));
-                        Score   : constant Natural := Style_Score (Info, Weight, Italic);
-                     begin
-                        --  CJK families are configured apart, after the others.
-                        if Family'Length > Name'Length and then Ada.Strings.Fixed.Index (Family, "cjk") = 0
-                          and then (not Families_Of.Contains (Family) or else Families_Of (Family).Score > Score)
-                        then
-                           Families_Of.Include (Family, (I, Score));
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-            --  The families whose best face meets the style best first
-            --  (as fontconfig weighs style over these weakly bound
-            --  families), then by name.
-            declare
-               package Order_Maps is new Ada.Containers.Indefinite_Ordered_Maps (String, Positive);
-               Order : Order_Maps.Map;
-            begin
-               for Position in Families_Of.Iterate loop
-                  declare
-                     C      : constant Choice := Choice_Maps.Element (Position);
-                     Key    : constant String := C.Score'Image;
-                     Family : constant String := Choice_Maps.Key (Position);
-                     --  A UI variant just before its family, as the
-                     --  distributions' configurations list them.
-                     UI     : constant Boolean :=
-                       Family'Length > 2 and then Family (Family'Last - 1 .. Family'Last) = "ui";
-                     Name   : constant String :=
-                       (if UI then Family (Family'First .. Family'Last - 2) & "0" else Family & "1");
-                  begin
-                     Order.Include ([1 .. 12 - Key'Length => '0'] & Key & "|" & Name, C.Item);
-                  end;
-               end loop;
-               for Item of Order loop
-                  declare
-                     Info : constant Face_Info := Catalogue.Item (Item);
-                  begin
-                     Once ((Info.Path, Info.Index), Stop);
-                     exit when Stop;
-                  end;
-               end loop;
-            end;
-         end Siblings;
-
-         List_Primary    : constant String := Primary (Expanded (Families));
-         Generic_Primary : constant String := Primary (Generic_List);
-      begin
-         if List_Primary /= "" then
-            Once (Catalogue.Pick (List_Primary, Weight, Italic), Stop);
-            --  A generic family's sub-families come straight after it.
-            if Found = No_Face and then List_Primary = Generic_Primary then
-               Siblings (List_Primary);
-            end if;
-         end if;
-         if Found = No_Face then
-            For_Each_Of (Expanded (Families), Weight, Italic, Once'Access);
-         end if;
-         if Found = No_Face and then Generic_Primary /= "" and then Reads < Max_Map_Reads then
-            Once (Catalogue.Pick (Generic_Primary, Weight, Italic), Stop);
-            if Found = No_Face then
-               Siblings (Generic_Primary);
-            end if;
-         end if;
-         if Found = No_Face and then Reads < Max_Map_Reads then
-            For_Each_Of (Generic_List & Script_Fonts (Code, Generic_List = Serif), Weight, Italic, Once'Access);
-         end if;
-         --  Then every face, the nearest in style first.
-         if Found = No_Face and then Reads < Max_Map_Reads then
-            declare
-               type Entry_Score is record
-                  Score : Natural;
-                  Item  : Positive;
-               end record;
-               package Score_Vectors is new Ada.Containers.Vectors (Positive, Entry_Score);
-               function Less (L, R : Entry_Score) return Boolean is
-                 (L.Score < R.Score or else (L.Score = R.Score and then L.Item < R.Item));
-               package Sorting is new Score_Vectors.Generic_Sorting (Less);
-               Order : Score_Vectors.Vector;
-            begin
-               for I in 1 .. Catalogue.Count loop
-                  Order.Append (Entry_Score'(Style_Score (Catalogue.Item (I), Weight, Italic), I));
-               end loop;
-               Sorting.Sort (Order);
-               for E of Order loop
-                  declare
-                     Info : constant Face_Info := Catalogue.Item (E.Item);
-                  begin
-                     Once ((Info.Path, Info.Index), Stop);
-                     exit when Stop;
-                  end;
-               end loop;
-            end;
-         end if;
-      end;
+         end;
+      end loop;
       Catalogue.Remember (Key, Found);
       return Found;
    exception

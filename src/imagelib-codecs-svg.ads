@@ -28,8 +28,8 @@
 --
 --  Text: text, tspan and a, with x, y, dx, dy and rotate lists (as the
 --  specification has them; librsvg takes only a list's first value and
---  ignores rotate), text-anchor per chunk, font-family (generic families
---  and common metric aliases mapped as fontconfig maps them), font-size,
+--  ignores rotate), text-anchor per chunk, font-family (matched as
+--  fontconfig matches it, by its configuration), font-size,
 --  font-weight, font-style, letter-spacing, word-spacing (which librsvg
 --  ignores), xml:space, direction and unicode-bidi, and fill and stroke on
 --  the glyph outlines through the same paths as shapes. Fonts come from
@@ -52,8 +52,10 @@
 --  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
 --  converter), Images (data: URIs), Surfaces and Filters (filter effects),
 --  Fonts (font discovery and fallback, faces and glyph outlines through
---  textrender; Fonts.Shaping), Bidi, Unicode (generated character tables)
---  and Drawing (the tree walk and paint).
+--  textrender; Fonts.Shaping), Font_Config (fontconfig's configuration, read
+--  as fontconfig reads it), Languages (the languages fonts are ordered by),
+--  Bidi, Unicode (generated character tables) and Drawing (the tree walk and
+--  paint).
 package Imagelib.Codecs.SVG is
 
    --  The size the document declares: its width and height (in px, or units

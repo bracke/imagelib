@@ -36,7 +36,9 @@ package body Imagelib.Codecs.SVG.XML is
       end if;
    end UTF_8;
 
-   procedure Parse (Text : String; Doc : out Document; Ok : out Boolean; Root_Only : Boolean := False) is
+   procedure Parse
+     (Text : String; Doc : out Document; Ok : out Boolean; Root_Only : Boolean := False; All_Text : Boolean := False)
+   is
       Pos       : Natural := Text'First;
       Entities  : Entity_Vectors.Vector;
       Expanded  : Natural := 0;
@@ -402,8 +404,8 @@ package body Imagelib.Codecs.SVG.XML is
             New_E.Name := To_Unbounded_String (Raw (Colon + 1 .. Raw'Last));
             New_E.Foreign := Raw (Raw'First .. Colon - 1) /= "svg";
          end if;
-         New_E.Keep_Text := not New_E.Foreign and then To_String (New_E.Name) = "style";
-         New_E.In_Text := not New_E.Foreign
+         New_E.Keep_Text := All_Text or else (not New_E.Foreign and then To_String (New_E.Name) = "style");
+         New_E.In_Text := not All_Text and then not New_E.Foreign
            and then (To_String (New_E.Name) = "text"
                      or else (Current /= No_Node and then Doc.Elements (Positive (Current)).In_Text));
          New_E.Parent := Current;

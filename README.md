@@ -15,11 +15,19 @@ same `Orient`.
 SVG covers what icon themes draw with, filters, patterns, markers and text
 included (see `src/imagelib-codecs-svg.ads`). Text is drawn from the fonts'
 own outlines -- TrueType `glyf`, and CFF or CFF2 charstrings in `.otf` fonts,
-CID-keyed ones included -- read through [textrender](../textrender), in fonts
-found by scanning the usual font directories once per process (no fontconfig,
-no FreeType);
-a character the chosen font lacks comes from the next installed font that
-has it, as fontconfig orders them. Text is shaped as Pango and HarfBuzz
+CID-keyed ones included -- read through [textrender](../textrender) (no
+FreeType). Fonts are chosen as fontconfig chooses them for librsvg, without
+linking fontconfig: its configuration is read in Ada (`FONTCONFIG_FILE`,
+`FONTCONFIG_PATH` or `/etc/fonts/fonts.conf`, with the files it includes),
+its font directories are scanned once per process, and its aliases and
+family and language rules order the installed faces as `fc-match -s` does
+for the text's language (the user's, or the script's for text the user's
+language is not written in); a character the chosen face lacks comes from
+the next face in that order that has it. Where there is no fontconfig
+configuration (Windows, macOS) a built-in one stands in: the usual font
+directories, generic families listing the fonts usually installed, and the
+common metric aliases. `tests/bin/font_order FAMILIES LANGUAGE` prints the
+order, to compare with fontconfig's. Text is shaped as Pango and HarfBuzz
 shape it for librsvg: the Unicode bidi algorithm, Arabic joining, GSUB
 substitutions and GPOS kerning and mark attachment (not the Indic and
 Southeast Asian shapers' reordering). Without an installed font, text is

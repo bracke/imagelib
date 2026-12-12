@@ -1,8 +1,10 @@
 with Ada.Directories;
+with Ada.Unchecked_Deallocation;
 with Ada.Streams.Stream_IO;
 
 with Zlib;
 
+with Imagelib.Buffers;
 with Imagelib.Codecs.BMP;
 with Imagelib.Codecs.GIF;
 with Imagelib.Codecs.ICO;
@@ -180,25 +182,16 @@ package body Imagelib is
    function Is_Gzip (Data : Byte_Array) return Boolean is
      (At_Offset (Data, 0) = 16#1F# and then At_Offset (Data, 1) = 16#8B#);
 
-   --  An SVG's text: Data, or Data inflated when it is gzip-compressed.
-   procedure SVG_Text (Data : Byte_Array; Bounds : Limits; Text : out Byte_Vectors.Vector; Ok : out Boolean) is
+   --  An SVGZ's text: Data inflated (Ok False when it is not a gzip stream
+   --  within Max_Input_Bytes).
+   procedure SVG_Text
+     (Data   : Byte_Array;
+      Bounds : Limits;
+      Text   : out Imagelib.Buffers.Byte_Array_Access;
+      Ok     : out Boolean) is
    begin
-      if Is_Gzip (Data) then
-         Imagelib.Inflation.Inflate (Data, Zlib.GZip, Bounds.Max_Input_Bytes, Text, Ok);
-      else
-         Text.Clear;
-         Ok := True;
-      end if;
+      Imagelib.Inflation.Inflate (Data, Zlib.GZip, Bounds.Max_Input_Bytes, Text, Ok);
    end SVG_Text;
-
-   function To_Array (V : Byte_Vectors.Vector) return Byte_Array is
-      Result : Byte_Array (1 .. Offset (V.Length));
-   begin
-      for I in Result'Range loop
-         Result (I) := V (Natural (I) - 1);
-      end loop;
-      return Result;
-   end To_Array;
 
    ---------------------------------------------------------------------------
    --  Extent and decode
@@ -222,11 +215,14 @@ package body Imagelib is
          when SVG  =>
             if Is_Gzip (Data) then
                declare
-                  Text : Byte_Vectors.Vector;
-                  Ok   : Boolean;
+                  Text  : Imagelib.Buffers.Byte_Array_Access;
+                  Ok    : Boolean;
+                  Known : Boolean;
                begin
                   SVG_Text (Data, Default_Limits, Text, Ok);
-                  return Ok and then Imagelib.Codecs.SVG.Extent (To_Array (Text), Width, Height);
+                  Known := Ok and then Imagelib.Codecs.SVG.Extent (Text.all, Width, Height);
+                  Imagelib.Buffers.Free (Text);
+                  return Known;
                end;
             end if;
             return Imagelib.Codecs.SVG.Extent (Data, Width, Height);
@@ -304,7 +300,7 @@ package body Imagelib is
          when SVG =>
             if Is_Gzip (Data) then
                declare
-                  Text : Byte_Vectors.Vector;
+                  Text : Imagelib.Buffers.Byte_Array_Access;
                   Ok   : Boolean;
                begin
                   SVG_Text (Data, Bounds, Text, Ok);
@@ -312,7 +308,12 @@ package body Imagelib is
                      Status := Malformed;
                      return;
                   end if;
-                  Render_SVG (To_Array (Text), Result, Status, Max_Side, Bounds);
+                  Render_SVG (Text.all, Result, Status, Max_Side, Bounds);
+                  Imagelib.Buffers.Free (Text);
+               exception
+                  when others =>
+                     Imagelib.Buffers.Free (Text);
+                     raise;
                end;
             else
                Render_SVG (Data, Result, Status, Max_Side, Bounds);
@@ -458,50 +459,65 @@ package body Imagelib is
    function Scale (Source : Image; Width, Height : Positive) return Image is
       type Float_Array is array (Natural range <>) of Float;
       type Float_Access is access Float_Array;
+      type Span_Access is access Span;
+      type Span_Table is array (Positive range <>) of Span_Access;
+      procedure Free is new Ada.Unchecked_Deallocation (Float_Array, Float_Access);
+      procedure Free is new Ada.Unchecked_Deallocation (Span, Span_Access);
       SW : constant Natural := Source.Width;
       SH : constant Natural := Source.Height;
       Result : Image;
-   begin
-      if SW = 0 or else SH = 0 then
-         return Blank (Width, Height);
-      elsif SW = Width and then SH = Height then
-         return Source;
-      end if;
-      declare
-         --  Premultiplied RGBA, Width x SH after the horizontal pass.
-         Wide : constant Float_Access := new Float_Array (0 .. 4 * Width * SH - 1);
+      --  Premultiplied RGBA, Width x SH after the horizontal pass.
+      Wide    : Float_Access;
+      Columns : Span_Table (1 .. Width);
+
+      --  The horizontal pass: each source row's columns brought to Width,
+      --  premultiplied.
+      procedure Widen (Pixels : Byte_Array) is
       begin
-         for X in 1 .. Width loop
-            declare
-               S : constant Span := Span_Of (X, SW, Width);
-            begin
-               for Y in 0 .. SH - 1 loop
-                  declare
-                     Acc : array (0 .. 3) of Float := [others => 0.0];
-                  begin
-                     for K in 0 .. S.Count loop
-                        if S.Weights (K) > 0.0 then
+         for Y in 0 .. SH - 1 loop
+            for X in 1 .. Width loop
+               declare
+                  S     : Span renames Columns (X).all;
+                  Red   : Float := 0.0;
+                  Green : Float := 0.0;
+                  Blue  : Float := 0.0;
+                  Alpha : Float := 0.0;
+                  Row   : constant Offset := Offset (4 * (Y * SW + S.First));
+               begin
+                  for K in 0 .. S.Count loop
+                     declare
+                        W : constant Float := S.Weights (K);
+                     begin
+                        if W > 0.0 then
                            declare
-                              P : constant Natural := 4 * (Y * SW + S.First + K);
-                              A : constant Float := Float (Source.Pixels.Element (P + 3)) / 255.0;
-                              W : constant Float := S.Weights (K);
+                              P : constant Offset := Row + Offset (4 * K);
+                              A : constant Float := Float (Pixels (P + 3)) / 255.0;
                            begin
-                              Acc (0) := Acc (0) + W * Float (Source.Pixels.Element (P)) * A;
-                              Acc (1) := Acc (1) + W * Float (Source.Pixels.Element (P + 1)) * A;
-                              Acc (2) := Acc (2) + W * Float (Source.Pixels.Element (P + 2)) * A;
-                              Acc (3) := Acc (3) + W * A;
+                              Red := Red + W * Float (Pixels (P)) * A;
+                              Green := Green + W * Float (Pixels (P + 1)) * A;
+                              Blue := Blue + W * Float (Pixels (P + 2)) * A;
+                              Alpha := Alpha + W * A;
                            end;
                         end if;
-                     end loop;
-                     for C in 0 .. 3 loop
-                        Wide (4 * (Y * Width + X - 1) + C) := Acc (C);
-                     end loop;
+                     end;
+                  end loop;
+                  declare
+                     Q : constant Natural := 4 * (Y * Width + X - 1);
+                  begin
+                     Wide (Q) := Red;
+                     Wide (Q + 1) := Green;
+                     Wide (Q + 2) := Blue;
+                     Wide (Q + 3) := Alpha;
                   end;
-               end loop;
-            end;
+               end;
+            end loop;
          end loop;
+      end Widen;
 
-         Result := Blank (Width, Height);
+      --  The vertical pass: the widened rows brought to Height, back to
+      --  straight alpha.
+      procedure Narrow (Pixels : in out Byte_Array) is
+      begin
          for Y in 1 .. Height loop
             declare
                S : constant Span := Span_Of (Y, SH, Height);
@@ -509,7 +525,7 @@ package body Imagelib is
                for X in 0 .. Width - 1 loop
                   declare
                      Acc : array (0 .. 3) of Float := [others => 0.0];
-                     Q   : constant Natural := 4 * ((Y - 1) * Width + X);
+                     Q   : constant Offset := Offset (4 * ((Y - 1) * Width + X));
                   begin
                      for K in 0 .. S.Count loop
                         if S.Weights (K) > 0.0 then
@@ -521,18 +537,42 @@ package body Imagelib is
                      --  Back to straight alpha.
                      if Acc (3) > 0.000_1 then
                         for C in 0 .. 2 loop
-                           Result.Pixels.Replace_Element
-                             (Q + C, Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (C) / Acc (3))))));
+                           Pixels (Q + Offset (C)) :=
+                             Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (C) / Acc (3)))));
                         end loop;
                      end if;
-                     Result.Pixels.Replace_Element
-                       (Q + 3, Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (3) * 255.0)))));
+                     Pixels (Q + 3) := Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (3) * 255.0))));
                   end;
                end loop;
             end;
          end loop;
-      end;
+      end Narrow;
+
+      procedure Release is
+      begin
+         Free (Wide);
+         for Column of Columns loop
+            Free (Column);
+         end loop;
+      end Release;
+   begin
+      if SW = 0 or else SH = 0 then
+         return Blank (Width, Height);
+      elsif SW = Width and then SH = Height then
+         return Source;
+      end if;
+      Wide := new Float_Array (0 .. 4 * Width * SH - 1);
+      for X in Columns'Range loop
+         Columns (X) := new Span'(Span_Of (X, SW, Width));
+      end loop;
+      Imagelib.Buffers.Query (Source.Pixels, Widen'Access);
+      Imagelib.Buffers.Fill (Result, Width, Height, Narrow'Access);
+      Release;
       return Result;
+   exception
+      when others =>
+         Release;
+         raise;
    end Scale;
 
 end Imagelib;

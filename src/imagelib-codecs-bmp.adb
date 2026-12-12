@@ -1,5 +1,7 @@
 with Interfaces;
 
+with Imagelib.Buffers;
+
 package body Imagelib.Codecs.BMP is
 
    use type Ada.Streams.Stream_Element_Offset;
@@ -209,14 +211,16 @@ package body Imagelib.Codecs.BMP is
       H       : constant Natural := Head.Height;
       Palette : array (0 .. 255, 0 .. 2) of Byte := [others => [others => 0]];
       Colours : Natural := 0;
+      --  The pixels as they are decoded, into Result when they all are.
+      Canvas  : Imagelib.Buffers.Byte_Array_Access;
 
       procedure Put (X, Y : Natural; R, G, B, A : Byte) is
-         At_Pixel : constant Natural := 4 * (Y * W + X);
+         At_Pixel : constant Offset := 4 * (Offset (Y) * Offset (W) + Offset (X));
       begin
-         Result.Pixels.Replace_Element (At_Pixel, R);
-         Result.Pixels.Replace_Element (At_Pixel + 1, G);
-         Result.Pixels.Replace_Element (At_Pixel + 2, B);
-         Result.Pixels.Replace_Element (At_Pixel + 3, A);
+         Canvas (At_Pixel) := R;
+         Canvas (At_Pixel + 1) := G;
+         Canvas (At_Pixel + 2) := B;
+         Canvas (At_Pixel + 3) := A;
       end Put;
 
       --  A palette entry; one past the table is opaque black.
@@ -379,15 +383,24 @@ package body Imagelib.Codecs.BMP is
             end loop;
          end loop;
       end if;
-      Result := Blank (W, H);
+      --  Pixels a run skips stay transparent black, as Blank's are.
+      Canvas := new Byte_Array (0 .. 4 * Offset (W) * Offset (H) - 1);
+      Canvas.all := [others => 0];
       if Head.Compression in BI_RLE8 | BI_RLE4 then
          Decode_RLE;
       else
          Decode_Rows;
       end if;
-      if Status /= Decoded then
-         Result := (others => <>);
+      if Status = Decoded then
+         Result.Width := W;
+         Result.Height := H;
+         Imagelib.Buffers.Store (Result.Pixels, Canvas.all);
       end if;
+      Imagelib.Buffers.Free (Canvas);
+   exception
+      when others =>
+         Imagelib.Buffers.Free (Canvas);
+         raise;
    end Decode_Pixels;
 
    function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
@@ -494,18 +507,26 @@ package body Imagelib.Codecs.BMP is
             Status := Malformed;
             return;
          end if;
-         for R in 0 .. H - 1 loop
-            declare
-               Line : constant Big := Colour_End + Big (R) * Stride;
-               Y    : constant Natural := (if Head.Top_Down then R else H - 1 - R);
+         declare
+            --  A set bit in the AND mask is a transparent pixel.
+            procedure Mask (Pixels : in out Byte_Array) is
             begin
-               for X in 0 .. W - 1 loop
-                  if (At_Index (Data, Line + Big (X / 8)) / 2 ** (7 - X mod 8)) mod 2 = 1 then
-                     Result.Pixels.Replace_Element (4 * (Y * W + X) + 3, 0);
-                  end if;
+               for R in 0 .. H - 1 loop
+                  declare
+                     Line : constant Big := Colour_End + Big (R) * Stride;
+                     Y    : constant Natural := (if Head.Top_Down then R else H - 1 - R);
+                  begin
+                     for X in 0 .. W - 1 loop
+                        if (At_Index (Data, Line + Big (X / 8)) / 2 ** (7 - X mod 8)) mod 2 = 1 then
+                           Pixels (4 * (Offset (Y) * Offset (W) + Offset (X)) + 3) := 0;
+                        end if;
+                     end loop;
+                  end;
                end loop;
-            end;
-         end loop;
+            end Mask;
+         begin
+            Imagelib.Buffers.Update (Result.Pixels, Mask'Access);
+         end;
       end;
    exception
       --  As Decode's.

@@ -1,3 +1,4 @@
+with Imagelib.Buffers;
 with Imagelib.Codecs.WebP.Alpha;
 with Imagelib.Codecs.WebP.Buffers;
 with Imagelib.Codecs.WebP.Lossless;
@@ -186,13 +187,13 @@ package body Imagelib.Codecs.WebP is
 
    --  Copy Pixels into the result.
    procedure Deliver (Pixels : Byte_Buffer; Width, Height : Positive; Result : out Image) is
+      --  Byte_Buffer and Byte_Array differ only in their index type.
+      procedure Copy (Target : in out Byte_Array) is
+      begin
+         Target := Byte_Array (Pixels);
+      end Copy;
    begin
-      Result.Width := Width;
-      Result.Height := Height;
-      Result.Pixels.Set_Length (Ada.Containers.Count_Type (Pixels'Length));
-      for I in Pixels'Range loop
-         Result.Pixels.Replace_Element (I, Pixels (I));
-      end loop;
+      Imagelib.Buffers.Fill (Result, Width, Height, Copy'Access);
    end Deliver;
 
    --  Decode the first frame of an animation whose chunks after VP8X start

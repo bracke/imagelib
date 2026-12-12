@@ -756,12 +756,21 @@ package body Imagelib.Codecs.SVG.Styles is
             Parse_Length (V, L, Ok);
             if Ok and then L.Value >= 0.0 then
                S.Font_Size := Resolve (L, Parent.Font_Size, Parent.Font_Size);
+            --  librsvg's keywords: 12pt at 90 dpi, steps of 1.2.
             elsif Lower = "medium" then
-               S.Font_Size := 16.0;
+               S.Font_Size := 15.0;
             elsif Lower = "small" then
-               S.Font_Size := 13.0;
+               S.Font_Size := 15.0 / 1.2;
+            elsif Lower = "x-small" then
+               S.Font_Size := 15.0 / 1.44;
+            elsif Lower = "xx-small" then
+               S.Font_Size := 15.0 / 1.728;
             elsif Lower = "large" then
                S.Font_Size := 18.0;
+            elsif Lower = "x-large" then
+               S.Font_Size := 21.6;
+            elsif Lower = "xx-large" then
+               S.Font_Size := 25.92;
             elsif Lower = "larger" then
                S.Font_Size := Parent.Font_Size * 1.2;
             elsif Lower = "smaller" then

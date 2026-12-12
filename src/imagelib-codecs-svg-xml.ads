@@ -134,6 +134,22 @@ private package Imagelib.Codecs.SVG.XML is
    --  @return The text.
    function Text (Doc : Document; N : Node_Id) return String;
 
+   --  Whether a node is character data within a text element: a node
+   --  named "#text", foreign so the tree walk passes it by, its Text the
+   --  characters (references expanded, adjacent runs and CDATA joined).
+   --
+   --  @param Doc The document.
+   --  @param N The node.
+   --  @return True for character data.
+   function Is_Text (Doc : Document; N : Node_Id) return Boolean;
+
+   --  The node before N among its parent's children.
+   --
+   --  @param Doc The document.
+   --  @param N The node.
+   --  @return The sibling before, or No_Node.
+   function Previous_Sibling (Doc : Document; N : Node_Id) return Node_Id;
+
 private
 
    type Element is record
@@ -147,6 +163,8 @@ private
       First_Attr   : Positive := 1;
       Attr_Count   : Natural := 0;
       Keep_Text    : Boolean := False;
+      --  Within a text element: its character data become #text nodes.
+      In_Text      : Boolean := False;
       Text         : Unbounded_String;
    end record;
 

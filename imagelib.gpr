@@ -2,6 +2,7 @@ with "config/imagelib_config.gpr";
 with "zlib.gpr";
 with "jpeglib.gpr";
 with "giflib.gpr";
+with "textrender.gpr";
 
 project Imagelib is
 

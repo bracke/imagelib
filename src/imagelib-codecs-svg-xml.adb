@@ -321,6 +321,45 @@ package body Imagelib.Codecs.SVG.XML is
             end loop;
             return;
          end if;
+         if Doc.Elements (Positive (Current)).In_Text then
+            declare
+               Chars : constant String := (if Expand_It then Expand (Raw, False) else Raw);
+               Last  : constant Node_Id := Doc.Elements (Positive (Current)).Last_Child;
+            begin
+               if Chars'Length = 0 then
+                  return;
+               elsif Last /= No_Node and then To_String (Doc.Elements (Positive (Last)).Name) = "#text" then
+                  Append (Doc.Elements.Reference (Positive (Last)).Text, Chars);
+                  return;
+               elsif Natural (Doc.Elements.Length) >= Max_Elements then
+                  raise Parse_Error;
+               end if;
+               declare
+                  Node : Element;
+                  Id   : Node_Id;
+               begin
+                  Node.Name := To_Unbounded_String ("#text");
+                  Node.Raw_Name := Node.Name;
+                  Node.Foreign := True;
+                  Node.Parent := Current;
+                  Node.First_Attr := Natural (Doc.Attributes.Length) + 1;
+                  Node.Text := To_Unbounded_String (Chars);
+                  Doc.Elements.Append (Node);
+                  Id := Node_Id (Doc.Elements.Length);
+                  declare
+                     P : Element renames Doc.Elements.Reference (Positive (Current));
+                  begin
+                     if P.Last_Child = No_Node then
+                        P.First_Child := Id;
+                     else
+                        Doc.Elements.Reference (Positive (P.Last_Child)).Next_Sibling := Id;
+                     end if;
+                     P.Last_Child := Id;
+                  end;
+               end;
+            end;
+            return;
+         end if;
          declare
             E : Element renames Doc.Elements.Reference (Positive (Current));
          begin
@@ -364,6 +403,9 @@ package body Imagelib.Codecs.SVG.XML is
             New_E.Foreign := Raw (Raw'First .. Colon - 1) /= "svg";
          end if;
          New_E.Keep_Text := not New_E.Foreign and then To_String (New_E.Name) = "style";
+         New_E.In_Text := not New_E.Foreign
+           and then (To_String (New_E.Name) = "text"
+                     or else (Current /= No_Node and then Doc.Elements (Positive (Current)).In_Text));
          New_E.Parent := Current;
          New_E.First_Attr := Natural (Doc.Attributes.Length) + 1;
          --  The attributes.
@@ -528,6 +570,25 @@ package body Imagelib.Codecs.SVG.XML is
      (To_String (Doc.Elements (Positive (N)).Name));
 
    function Is_Foreign (Doc : Document; N : Node_Id) return Boolean is (Doc.Elements (Positive (N)).Foreign);
+
+   function Is_Text (Doc : Document; N : Node_Id) return Boolean is
+     (N /= No_Node and then To_String (Doc.Elements (Positive (N)).Name) = "#text");
+
+   function Previous_Sibling (Doc : Document; N : Node_Id) return Node_Id is
+      P : constant Node_Id := Doc.Elements (Positive (N)).Parent;
+      C : Node_Id := (if P = No_Node then No_Node else Doc.Elements (Positive (P)).First_Child);
+   begin
+      if C = N then
+         return No_Node;
+      end if;
+      while C /= No_Node loop
+         if Doc.Elements (Positive (C)).Next_Sibling = N then
+            return C;
+         end if;
+         C := Doc.Elements (Positive (C)).Next_Sibling;
+      end loop;
+      return No_Node;
+   end Previous_Sibling;
 
    function Parent (Doc : Document; N : Node_Id) return Node_Id is (Doc.Elements (Positive (N)).Parent);
 

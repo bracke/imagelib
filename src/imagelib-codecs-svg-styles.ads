@@ -72,7 +72,8 @@ private package Imagelib.Codecs.SVG.Styles is
       Current           : Color := Black;
       Visible           : Boolean := True;
       Clip_Rule         : Raster.Fill_Rule := Raster.Non_Zero;
-      Font_Size         : Real := 16.0;
+      --  librsvg's initial font size.
+      Font_Size         : Real := 12.0;
       Font_Family       : Unbounded_String := To_Unbounded_String ("Times New Roman");
       --  100 .. 900, 400 normal, 700 bold.
       Font_Weight       : Positive := 400;

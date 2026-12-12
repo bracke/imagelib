@@ -24,13 +24,25 @@
 --  feDisplacementMap and the lighting primitives are left out of the chain
 --  as a failed primitive is; BackgroundImage reads as transparent.
 --
+--  Text: text, tspan and a, with x, y, dx, dy and rotate lists (as the
+--  specification has them; librsvg takes only a list's first value and
+--  ignores rotate), text-anchor per chunk, font-family (generic families
+--  and common metric aliases mapped as fontconfig maps them), font-size,
+--  font-weight, font-style, letter-spacing, word-spacing (which librsvg
+--  ignores), xml:space, kerning from GPOS or kern, and fill and stroke on
+--  the glyph outlines through the same paths as shapes. Fonts come from
+--  Fonts (TrueType glyf faces); text with no font installed is left out.
+--  No textPath (librsvg draws none), no bidi or complex shaping, no
+--  ligatures and no font fallback per character.
+--
 --  No scripting or animation: an element it cannot draw is left out, the
 --  rest is drawn.
 --
 --  The work lives in private children: XML (the parser), CSS, Styles (the
 --  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
---  converter), Images (data: URIs), Surfaces and Filters (filter effects)
---  and Drawing (the tree walk and paint).
+--  converter), Images (data: URIs), Surfaces and Filters (filter effects),
+--  Fonts (font discovery and glyph outlines) and Drawing (the tree walk and
+--  paint).
 package Imagelib.Codecs.SVG is
 
    --  The size the document declares: its width and height (in px, or units

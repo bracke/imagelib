@@ -9,6 +9,7 @@ with Ada.Strings.Unbounded;
 
 with Imagelib.Codecs.SVG.CSS;
 with Imagelib.Codecs.SVG.Filters;
+with Imagelib.Codecs.SVG.Fonts;
 with Imagelib.Codecs.SVG.Geometry;
 with Imagelib.Codecs.SVG.Images;
 with Imagelib.Codecs.SVG.Raster;
@@ -384,6 +385,7 @@ package body Imagelib.Codecs.SVG.Drawing is
      (String, Node_Id, Ada.Strings.Hash, "=", XML."=");
 
    package Flag_Vectors is new Ada.Containers.Vectors (Positive, Boolean);
+   package Face_Maps is new Ada.Containers.Indefinite_Hashed_Maps (String, Natural, Ada.Strings.Hash, "=");
    package Declaration_Lists is new Ada.Containers.Vectors
      (Positive, CSS.Declaration_Vectors.Vector, CSS.Declaration_Vectors."=");
    package Style_Vectors is new Ada.Containers.Vectors (Positive, Styles.Style, Styles."=");
@@ -687,6 +689,9 @@ package body Imagelib.Codecs.SVG.Drawing is
 
       function Node_Bounds (N : Node_Id; M : Matrix; Depth : Natural) return Rectangle;
 
+      --  The bounds of a text element's glyphs, mapped by M.
+      function Text_Bounds (N : Node_Id; M : Matrix) return Rectangle;
+
       --  The bounds of an element's content in the space M maps from: its
       --  own user space (its transform already applied).
       function Content_Bounds (N : Node_Id; M : Matrix; Depth : Natural) return Rectangle is
@@ -714,6 +719,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                end if;
                return Result;
             end;
+         elsif Name (N) = "text" then
+            return Text_Bounds (N, M);
          elsif Name (N) in "g" | "a" | "svg" | "switch" | "symbol" then
             declare
                C : Node_Id := XML.First_Child (Doc, N);
@@ -1298,6 +1305,446 @@ package body Imagelib.Codecs.SVG.Drawing is
             end if;
          end if;
       end Draw_Shape;
+
+      ------------------------------------------------------------------------
+      --  Text
+      ------------------------------------------------------------------------
+
+      --  The faces opened for this drawing, by file.
+      Max_Faces  : constant := 8;
+      Faces      : array (1 .. Max_Faces) of Fonts.Face;
+      Face_Paths : array (1 .. Max_Faces) of Ada.Strings.Unbounded.Unbounded_String;
+      Face_Count : Natural := 0;
+      Face_Cache : Face_Maps.Map;
+
+      function Find_Face (S : Styles.Style) return Natural;
+
+      --  The face a style's font comes from: a slot of Faces, or 0.
+      function Face_For (S : Styles.Style) return Natural is
+         Key : constant String :=
+           US (S.Font_Family) & "|" & S.Font_Weight'Image & "|" & Styles.Font_Slant'Image (S.Font_Style);
+         Slot : Natural;
+      begin
+         if Face_Cache.Contains (Key) then
+            return Face_Cache.Element (Key);
+         end if;
+         Slot := Find_Face (S);
+         Face_Cache.Insert (Key, Slot);
+         return Slot;
+      end Face_For;
+
+      function Find_Face (S : Styles.Style) return Natural is
+         Path : constant String :=
+           Fonts.Find (US (S.Font_Family), S.Font_Weight, Styles."/=" (S.Font_Style, Styles.Upright));
+         Ok   : Boolean;
+      begin
+         if Path = "" then
+            return 0;
+         end if;
+         for I in 1 .. Face_Count loop
+            if US (Face_Paths (I)) = Path then
+               return I;
+            end if;
+         end loop;
+         if Face_Count = Max_Faces then
+            return 0;
+         end if;
+         Fonts.Open (Faces (Face_Count + 1), Path, Ok);
+         if not Ok then
+            return 0;
+         end if;
+         Face_Count := Face_Count + 1;
+         Face_Paths (Face_Count) := Ada.Strings.Unbounded.To_Unbounded_String (Path);
+         return Face_Count;
+      end Find_Face;
+
+      --  A glyph placed: its face and glyph, its origin on the baseline and
+      --  its rotation (degrees), its size, and the style it is painted with.
+      type Placed_Glyph is record
+         Face   : Natural := 0;
+         Glyph  : Natural := 0;
+         X, Y   : Real := 0.0;
+         Rotate : Real := 0.0;
+         Size   : Real := 0.0;
+         Style  : Positive := 1;
+      end record;
+      package Glyph_Vectors is new Ada.Containers.Vectors (Positive, Placed_Glyph);
+
+      --  The most characters one text element lays out.
+      Max_Characters : constant := 100_000;
+
+      --  Lay a text element out as librsvg does: its character data,
+      --  white space normalised per xml:space, cut into chunks where a
+      --  character is positioned absolutely, each chunk anchored by
+      --  text-anchor; glyph advances, kerning, letter- and word-spacing,
+      --  and the x, y, dx, dy and rotate lists of the text and its tspans.
+      procedure Layout_Text
+        (T      : Node_Id;
+         S      : Styles.Style;
+         Glyphs : out Glyph_Vectors.Vector;
+         Styles_Used : out Style_Vectors.Vector)
+      is
+         type Char_Info is record
+            Code       : Natural := 0;
+            Style      : Positive := 1;
+            Run        : Node_Id := No_Node;
+            Has_X, Has_Y : Boolean := False;
+            X, Y, DX, DY : Real := 0.0;
+            Rotate     : Real := 0.0;
+            Anchor     : Styles.Anchor := Styles.Anchor_Start;
+         end record;
+         package Char_Vectors is new Ada.Containers.Vectors (Positive, Char_Info);
+         Chars : Char_Vectors.Vector;
+
+         --  The numbers of a list attribute, as lengths resolved on an axis.
+         type Real_List is array (Positive range <>) of Real;
+
+         function List_Of (N : Node_Id; Attribute : String; Axis : Character; Font_Size : Real) return Real_List is
+            Text  : constant String := Get (N, Attribute);
+            Pos   : Natural := Text'First;
+            Out_L : Real_List (1 .. Text'Length / 2 + 1);
+            Count : Natural := 0;
+         begin
+            loop
+               Skip_Separator (Text, Pos);
+               exit when Pos > Text'Last or else Count = Out_L'Last;
+               declare
+                  Start : constant Natural := Pos;
+                  L     : Styles.Length;
+                  Ok    : Boolean;
+               begin
+                  while Pos <= Text'Last and then Text (Pos) not in ' ' | ',' | ASCII.HT | ASCII.LF | ASCII.CR loop
+                     Pos := Pos + 1;
+                  end loop;
+                  Styles.Parse_Length (Text (Start .. Pos - 1), L, Ok);
+                  exit when not Ok;
+                  Count := Count + 1;
+                  Out_L (Count) :=
+                    (if Axis = 'a' then L.Value
+                     else Styles.Resolve (L, (if Axis = 'x' then VP_W else VP_H), Font_Size));
+               end;
+            end loop;
+            return Out_L (1 .. Count);
+         end List_Of;
+
+         --  Whether xml:space="preserve" holds at a node.
+         function Preserved (N : Node_Id) return Boolean is
+            P : Node_Id := N;
+         begin
+            while P /= No_Node loop
+               if Has (P, "xml:space") then
+                  return Get (P, "xml:space") = "preserve";
+               end if;
+               P := XML.Parent (Doc, P);
+            end loop;
+            return False;
+         end Preserved;
+
+         --  Append the characters of a run of character data.
+         procedure Add_Run (N : Node_Id; Style : Positive) is
+            Raw  : constant String := XML.Text (Doc, N);
+            Keep : constant Boolean := Preserved (N);
+            First : Natural := Raw'First;
+            Last  : Natural := Raw'Last;
+            Was_Space : Boolean := False;
+            I : Natural;
+
+            function Space (C : Character) return Boolean is (C in ' ' | ASCII.HT | ASCII.LF | ASCII.CR);
+
+            procedure Put (Code : Natural) is
+            begin
+               if Natural (Chars.Length) < Max_Characters then
+                  Chars.Append (Char_Info'(Code => Code, Style => Style, Run => N, others => <>));
+               end if;
+            end Put;
+         begin
+            if not Keep then
+               if XML.Previous_Sibling (Doc, N) = No_Node then
+                  while First <= Last and then Space (Raw (First)) loop
+                     First := First + 1;
+                  end loop;
+               end if;
+               if XML.Next_Sibling (Doc, N) = No_Node then
+                  while Last >= First and then Space (Raw (Last)) loop
+                     Last := Last - 1;
+                  end loop;
+               end if;
+            end if;
+            I := First;
+            while I <= Last loop
+               declare
+                  C    : constant Natural := Character'Pos (Raw (I));
+                  Code : Natural := C;
+                  Size : Positive := 1;
+               begin
+                  if C >= 16#F0# and then I + 3 <= Last then
+                     Code := (C mod 8) * 2 ** 18 + (Character'Pos (Raw (I + 1)) mod 64) * 2 ** 12
+                       + (Character'Pos (Raw (I + 2)) mod 64) * 64 + Character'Pos (Raw (I + 3)) mod 64;
+                     Size := 4;
+                  elsif C >= 16#E0# and then I + 2 <= Last then
+                     Code := (C mod 16) * 2 ** 12 + (Character'Pos (Raw (I + 1)) mod 64) * 64
+                       + Character'Pos (Raw (I + 2)) mod 64;
+                     Size := 3;
+                  elsif C >= 16#C0# and then I + 1 <= Last then
+                     Code := (C mod 32) * 64 + Character'Pos (Raw (I + 1)) mod 64;
+                     Size := 2;
+                  end if;
+                  I := I + Size;
+                  if Keep then
+                     Put ((if Code in 9 | 10 | 13 then 32 else Code));
+                  elsif Code in 10 | 13 then
+                     null;
+                  elsif Code in 9 | 32 then
+                     if not Was_Space then
+                        Put (32);
+                     end if;
+                     Was_Space := True;
+                  else
+                     Put (Code);
+                     Was_Space := False;
+                  end if;
+               end;
+            end loop;
+         end Add_Run;
+
+         --  The characters of an element and its descendants, then its
+         --  position lists applied to them (an inner list's values already
+         --  set stand).
+         procedure Walk (N : Node_Id; Parent_Style : Styles.Style; Depth : Natural) is
+            NS    : constant Styles.Style := (if N = T then Parent_Style else Cascade (N, Parent_Style));
+            First : constant Positive := Natural (Chars.Length) + 1;
+            Index : Positive;
+            C     : Node_Id := XML.First_Child (Doc, N);
+         begin
+            if Depth > 32 or else not NS.Display or else Visits = 0 then
+               return;
+            end if;
+            Visits := Visits - 1;
+            Styles_Used.Append (NS);
+            Index := Positive (Styles_Used.Length);
+            while C /= No_Node loop
+               if XML.Is_Text (Doc, C) then
+                  Add_Run (C, Index);
+               elsif not XML.Is_Foreign (Doc, C) and then Name (C) in "tspan" | "a" then
+                  Walk (C, NS, Depth + 1);
+               end if;
+               C := XML.Next_Sibling (Doc, C);
+            end loop;
+            declare
+               Last : constant Natural := Natural (Chars.Length);
+               XS   : constant Real_List := List_Of (N, "x", 'x', NS.Font_Size);
+               YS   : constant Real_List := List_Of (N, "y", 'y', NS.Font_Size);
+               DXS  : constant Real_List := List_Of (N, "dx", 'x', NS.Font_Size);
+               DYS  : constant Real_List := List_Of (N, "dy", 'y', NS.Font_Size);
+               RS   : constant Real_List := List_Of (N, "rotate", 'a', NS.Font_Size);
+            begin
+               --  Applied outermost last, so the inner lists, applied
+               --  first, are what a character keeps; recorded as set by
+               --  marking, outer lists fill only what is unset.
+               for K in First .. Last loop
+                  declare
+                     Ch : Char_Info renames Chars.Reference (K);
+                     I  : constant Positive := K - First + 1;
+                  begin
+                     if I <= XS'Last and then not Ch.Has_X then
+                        Ch.Has_X := True;
+                        Ch.X := XS (I);
+                        Ch.Anchor := NS.Text_Anchor;
+                     end if;
+                     if I <= YS'Last and then not Ch.Has_Y then
+                        Ch.Has_Y := True;
+                        Ch.Y := YS (I);
+                        if I > XS'Last then
+                           Ch.Anchor := NS.Text_Anchor;
+                        end if;
+                     end if;
+                     if I <= DXS'Last and then Ch.DX = 0.0 then
+                        Ch.DX := DXS (I);
+                     end if;
+                     if I <= DYS'Last and then Ch.DY = 0.0 then
+                        Ch.DY := DYS (I);
+                     end if;
+                  end;
+               end loop;
+               if RS'Length > 0 then
+                  for K in First .. Last loop
+                     declare
+                        Ch : Char_Info renames Chars.Reference (K);
+                     begin
+                        if Ch.Style = Index or else Ch.Rotate = 0.0 then
+                           Ch.Rotate := RS (Integer'Min (RS'Last, K - First + 1));
+                        end if;
+                     end;
+                  end loop;
+               end if;
+            end;
+         end Walk;
+      begin
+         Glyphs.Clear;
+         Styles_Used.Clear;
+         Walk (T, S, 0);
+         if Chars.Is_Empty then
+            return;
+         end if;
+         --  A text without x or y starts at 0, 0.
+         if not Chars (1).Has_X then
+            Chars.Reference (1).Has_X := True;
+            Chars.Reference (1).Anchor := S.Text_Anchor;
+         end if;
+         if not Chars (1).Has_Y then
+            Chars.Reference (1).Has_Y := True;
+         end if;
+         declare
+            Pen_X, Pen_Y : Real := 0.0;
+            First : Positive := 1;
+         begin
+            while First <= Chars.Last_Index loop
+               declare
+                  Last : Positive := First;
+                  Start_X : constant Real := (if Chars (First).Has_X then Chars (First).X else Pen_X);
+                  Start_Y : constant Real := (if Chars (First).Has_Y then Chars (First).Y else Pen_Y);
+                  X, Y : Real := 0.0;
+                  Prev_Face, Prev_Glyph : Natural := 0;
+                  Prev_Run : Node_Id := No_Node;
+                  Chunk_Start : constant Natural := Natural (Glyphs.Length);
+                  Shift : Real;
+               begin
+                  while Last < Chars.Last_Index
+                    and then not (Chars (Last + 1).Has_X or else Chars (Last + 1).Has_Y)
+                  loop
+                     Last := Last + 1;
+                  end loop;
+                  for K in First .. Last loop
+                     declare
+                        Ch   : constant Char_Info := Chars (K);
+                        CS   : Styles.Style renames Styles_Used (Ch.Style);
+                        Face : constant Natural := Face_For (CS);
+                        Size : constant Real := CS.Font_Size;
+                     begin
+                        if K > First then
+                           X := X + Ch.DX;
+                           Y := Y + Ch.DY;
+                        end if;
+                        if Face > 0 then
+                           declare
+                              Glyph : constant Natural := Fonts.Glyph_Of (Faces (Face), Ch.Code);
+                              Scale : constant Real := Size / Real (Fonts.Units_Per_Em (Faces (Face)));
+                           begin
+                              if Prev_Face = Face and then Prev_Run = Ch.Run then
+                                 X := X + Real (Fonts.Kerning (Faces (Face), Prev_Glyph, Glyph)) * Scale;
+                              end if;
+                              Glyphs.Append (Placed_Glyph'(Face, Glyph, X, Y, Ch.Rotate, Size, Ch.Style));
+                              X := X + Real (Fonts.Advance (Faces (Face), Glyph)) * Scale
+                                + Styles.Resolve (CS.Letter_Spacing, VP_W, Size);
+                              if Ch.Code = 32 then
+                                 X := X + Styles.Resolve (CS.Word_Spacing, VP_W, Size);
+                              end if;
+                              Prev_Face := Face;
+                              Prev_Glyph := Glyph;
+                              Prev_Run := Ch.Run;
+                           end;
+                        end if;
+                     end;
+                  end loop;
+                  Shift := (case Chars (First).Anchor is
+                               when Styles.Anchor_Start => 0.0,
+                               when Styles.Anchor_Middle => -X / 2.0,
+                               when Styles.Anchor_End => -X);
+                  for G in Chunk_Start + 1 .. Natural (Glyphs.Length) loop
+                     declare
+                        P : Placed_Glyph renames Glyphs.Reference (G);
+                     begin
+                        P.X := P.X + Start_X + Shift + Chars (First).DX;
+                        P.Y := P.Y + Start_Y + Chars (First).DY;
+                     end;
+                  end loop;
+                  Pen_X := Start_X + X + Shift + Chars (First).DX;
+                  Pen_Y := Start_Y + Y + Chars (First).DY;
+                  First := Last + 1;
+               end;
+            end loop;
+         end;
+      end Layout_Text;
+
+      --  A placed glyph's outline, in the text's user space.
+      procedure Glyph_Path (G : Placed_Glyph; P : in out Path) is
+         Scale : constant Real := G.Size / Real (Fonts.Units_Per_Em (Faces (G.Face)));
+         R     : constant Real := G.Rotate * Ada.Numerics.Pi / 180.0;
+      begin
+         Fonts.Outline
+           (Faces (G.Face), G.Glyph,
+            Translation (G.X, G.Y) * (Cos (R), Sin (R), -Sin (R), Cos (R), 0.0, 0.0) * Scaling (Scale, -Scale),
+            P, Segments);
+      end Glyph_Path;
+
+      function Text_Bounds (N : Node_Id; M : Matrix) return Rectangle is
+         Glyphs : Glyph_Vectors.Vector;
+         Used   : Style_Vectors.Vector;
+         P      : Path;
+      begin
+         Layout_Text (N, Tree_Style (N), Glyphs, Used);
+         for G of Glyphs loop
+            Glyph_Path (G, P);
+         end loop;
+         return Geometry.Bounds (P, M);
+      end Text_Bounds;
+
+      --  Draw a text element: each run of glyphs of one style filled, then
+      --  stroked, its paint's box the whole text's.
+      procedure Draw_Text (N : Node_Id; S : Styles.Style; CTM : Matrix) is
+         Glyphs : Glyph_Vectors.Vector;
+         Used   : Style_Vectors.Vector;
+         Whole  : Path;
+         Box    : Rectangle;
+      begin
+         Layout_Text (N, S, Glyphs, Used);
+         if Glyphs.Is_Empty then
+            return;
+         end if;
+         for G of Glyphs loop
+            Glyph_Path (G, Whole);
+         end loop;
+         Box := Geometry.Bounds (Whole, Identity);
+         declare
+            First : Positive := 1;
+         begin
+            while First <= Glyphs.Last_Index loop
+               declare
+                  Last   : Positive := First;
+                  RS     : constant Styles.Style := Used (Glyphs (First).Style);
+                  P      : Path;
+                  Holder : Raster.Buffer;
+                  Src    : Paint_Source;
+                  Ok     : Boolean;
+                  Cover  : Raster.Pixel_Box;
+               begin
+                  while Last < Glyphs.Last_Index and then Glyphs (Last + 1).Style = Glyphs (First).Style loop
+                     Last := Last + 1;
+                  end loop;
+                  for K in First .. Last loop
+                     Glyph_Path (Glyphs (K), P);
+                  end loop;
+                  if RS.Visible and then not P.Is_Empty then
+                     if RS.Fill.Kind /= Styles.No_Paint then
+                        Resolve_Paint (RS.Fill, RS, RS.Fill_Opacity, CTM, Box, Holder, Src, Ok);
+                        if Ok then
+                           Fill_Coverage (P, CTM, RS.Fill_Rule, Cover);
+                           Composite (Cover, Src);
+                        end if;
+                     end if;
+                     if RS.Stroke.Kind /= Styles.No_Paint then
+                        Resolve_Paint (RS.Stroke, RS, RS.Stroke_Opacity, CTM, Box, Holder, Src, Ok);
+                        if Ok then
+                           Stroke_Coverage (P, RS, CTM, Cover);
+                           Composite (Cover, Src);
+                        end if;
+                     end if;
+                  end if;
+                  First := Last + 1;
+               end;
+            end loop;
+         end;
+      end Draw_Text;
 
       ------------------------------------------------------------------------
       --  Clips, masks and layers
@@ -2177,7 +2624,7 @@ package body Imagelib.Codecs.SVG.Drawing is
          declare
             Kind : constant String := Name (N);
          begin
-            if not (Kind in "g" | "a" | "svg" | "use" | "switch" | "image" or else Is_Shape (N)) then
+            if not (Kind in "g" | "a" | "svg" | "use" | "switch" | "image" | "text" or else Is_Shape (N)) then
                return;
             end if;
             Visits := Visits - 1;
@@ -2205,6 +2652,11 @@ package body Imagelib.Codecs.SVG.Drawing is
                      C := XML.Next_Sibling (Doc, C);
                   end loop;
                end First_Passing;
+
+               procedure Text_Content is
+               begin
+                  Draw_Text (N, S, CTM);
+               end Text_Content;
 
                procedure Shape is
                begin
@@ -2319,6 +2771,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                   Effects (N, S, CTM, First_Passing'Access);
                elsif Kind = "image" then
                   Effects (N, S, CTM, Picture'Access);
+               elsif Kind = "text" then
+                  Effects (N, S, CTM, Text_Content'Access);
                elsif Kind = "g" or else Kind = "a" then
                   Effects (N, S, CTM, Children'Access);
                else

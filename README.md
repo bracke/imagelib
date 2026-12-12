@@ -5,6 +5,12 @@ Native Ada 2022 image decoding, with no C library: PNG, JPEG (through
 TIFF and WebP, and SVG at icon grade, to straight-alpha RGBA scaled to the size
 asked for. It replaces gdk-pixbuf in launcher and files.
 
+SVG covers what icon themes draw with, filters, patterns, markers and text
+included (see `src/imagelib-codecs-svg.ads`). Text is drawn from TrueType
+outlines read through [textrender](../textrender), in fonts found by scanning
+the usual font directories once per process (no fontconfig); without an
+installed font, text is left out.
+
 ```ada
 Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);
 ```

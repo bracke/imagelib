@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- text-lists.svg written out in single values, for librsvg: make_expected.py draws this, saved as text-lists.svg.48.rgba. -->
+  <g font-family="DejaVu Sans Mono" font-size="6">
+    <text x="2" y="8">w</text>
+    <text x="10" y="6">a</text>
+    <text x="18" y="8">v</text>
+    <text x="26" y="6">e</text>
+    <text x="2" y="18">s</text>
+    <text x="6.612305" y="17">t</text>
+    <text x="12.224609" y="18">e</text>
+    <text x="18.836914" y="17">p</text>
+    <text transform="translate(2 30) rotate(0)">t</text>
+    <text transform="translate(5.612305 30) rotate(20)">u</text>
+    <text transform="translate(9.224609 30) rotate(40)">r</text>
+    <text transform="translate(12.836914 30) rotate(-30)">n</text>
+    <text transform="translate(24 30) rotate(15)">t</text>
+    <text transform="translate(27.612305 30) rotate(15)">i</text>
+    <text transform="translate(31.224609 30) rotate(15)">l</text>
+    <text transform="translate(34.836914 30) rotate(15)">t</text>
+    <text x="2" y="42">a</text>
+    <text x="12" y="42">b</text>
+    <text x="18" y="40">c</text>
+    <text x="21.612305" y="40">d</text>
+    <text x="26" y="42">a</text>
+    <text x="36.224609" y="42">b</text>
+    <text x="46.449219" y="42">c</text>
+  </g>
+</svg>

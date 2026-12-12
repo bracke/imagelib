@@ -1,3 +1,5 @@
+with Imagelib.Buffers;
+
 package body Imagelib.Codecs.PNM is
 
    use type Ada.Streams.Stream_Element_Offset;
@@ -258,14 +260,104 @@ package body Imagelib.Codecs.PNM is
          function To_8 (Value : Natural) return Byte is
            (Byte ((Natural'Min (Value, Head.Maxval) * 255 + Head.Maxval / 2) / Head.Maxval));
 
-         procedure Put (X, Y : Natural; R, G, B, A : Byte) is
-            At_Pixel : constant Natural := 4 * (Y * W + X);
+         Valid : Boolean := True;
+
+         --  Read the raster into Pixels; Valid False when a plain one breaks.
+         procedure Paint (Pixels : in out Byte_Array) is
+
+            procedure Put (X, Y : Natural; R, G, B, A : Byte) with Inline is
+               At_Pixel : constant Offset := 4 * (Offset (Y) * Offset (W) + Offset (X));
+            begin
+               Pixels (At_Pixel) := R;
+               Pixels (At_Pixel + 1) := G;
+               Pixels (At_Pixel + 2) := B;
+               Pixels (At_Pixel + 3) := A;
+            end Put;
          begin
-            Result.Pixels.Replace_Element (At_Pixel, R);
-            Result.Pixels.Replace_Element (At_Pixel + 1, G);
-            Result.Pixels.Replace_Element (At_Pixel + 2, B);
-            Result.Pixels.Replace_Element (At_Pixel + 3, A);
-         end Put;
+            if not Plain and then Head.Kind /= '4' and then not Wide and then Head.Maxval = 255 then
+               --  Bytes at full range, which To_8 keeps as they are.
+               for P in 0 .. Offset (W) * Offset (H) - 1 loop
+                  declare
+                     From : constant Offset := Data'First + Offset (Head.Raster) + P * Offset (Depth);
+                     To   : constant Offset := 4 * P;
+                  begin
+                     case Head.Pixels is
+                        when Black_And_White | Grey =>
+                           Pixels (To .. To + 2) := [others => Data (From)];
+                           Pixels (To + 3) := 255;
+                        when Grey_Alpha =>
+                           Pixels (To .. To + 2) := [others => Data (From)];
+                           Pixels (To + 3) := Data (From + 1);
+                        when RGB =>
+                           Pixels (To .. To + 2) := Data (From .. From + 2);
+                           Pixels (To + 3) := 255;
+                        when RGB_Alpha =>
+                           Pixels (To .. To + 3) := Data (From .. From + 3);
+                     end case;
+                  end;
+               end loop;
+               return;
+            end if;
+            for Y in 0 .. H - 1 loop
+               for X in 0 .. W - 1 loop
+                  if Head.Kind = '4' then
+                     --  Bits packed eight a byte, each row starting a byte;
+                     --  1 is black.
+                     declare
+                        Value : constant Natural :=
+                          Natural
+                            (Data (Data'First + Offset (Head.Raster + Big (Y) * Big ((W + 7) / 8) + Big (X / 8))));
+                     begin
+                        Samples (0) := 1 - (Value / 2 ** (7 - X mod 8)) mod 2;
+                     end;
+                  elsif Head.Kind = '1' then
+                     --  Each 0 or 1 is a pixel, white space between optional.
+                     Skip (Data, Where);
+                     if Where.Position >= Length or else At_Index (Data, Where.Position) not in '0' | '1' then
+                        Valid := False;
+                        return;
+                     end if;
+                     Samples (0) := (if At_Index (Data, Where.Position) = '1' then 0 else 1);
+                     Where.Position := Where.Position + 1;
+                  elsif Plain then
+                     for C in 0 .. Depth - 1 loop
+                        declare
+                           Value : Big;
+                           Ok    : Boolean;
+                        begin
+                           Read_Number (Data, Where, Max_Maxval, Value, Ok);
+                           if not Ok then
+                              Valid := False;
+                              return;
+                           end if;
+                           Samples (C) := Natural (Value);
+                        end;
+                     end loop;
+                  else
+                     for C in 0 .. Depth - 1 loop
+                        if Wide then
+                           Samples (C) := 256 * Natural (Data (Data'First + Offset (Position)))
+                             + Natural (Data (Data'First + Offset (Position + 1)));
+                           Position := Position + 2;
+                        else
+                           Samples (C) := Natural (Data (Data'First + Offset (Position)));
+                           Position := Position + 1;
+                        end if;
+                     end loop;
+                  end if;
+                  case Head.Pixels is
+                     when Black_And_White | Grey =>
+                        Put (X, Y, To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (0)), 255);
+                     when Grey_Alpha =>
+                        Put (X, Y, To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (1)));
+                     when RGB =>
+                        Put (X, Y, To_8 (Samples (0)), To_8 (Samples (1)), To_8 (Samples (2)), 255);
+                     when RGB_Alpha =>
+                        Put (X, Y, To_8 (Samples (0)), To_8 (Samples (1)), To_8 (Samples (2)), To_8 (Samples (3)));
+                  end case;
+               end loop;
+            end loop;
+         end Paint;
       begin
          if not Plain then
             declare
@@ -278,65 +370,11 @@ package body Imagelib.Codecs.PNM is
                end if;
             end;
          end if;
-         Result := Blank (W, H);
-         for Y in 0 .. H - 1 loop
-            for X in 0 .. W - 1 loop
-               if Head.Kind = '4' then
-                  --  Bits packed eight a byte, each row starting a byte;
-                  --  1 is black.
-                  declare
-                     Value : constant Natural :=
-                       Natural (Data (Data'First + Offset (Head.Raster + Big (Y) * Big ((W + 7) / 8) + Big (X / 8))));
-                  begin
-                     Samples (0) := 1 - (Value / 2 ** (7 - X mod 8)) mod 2;
-                  end;
-               elsif Head.Kind = '1' then
-                  --  Each 0 or 1 is a pixel, white space between optional.
-                  Skip (Data, Where);
-                  if Where.Position >= Length or else At_Index (Data, Where.Position) not in '0' | '1' then
-                     Result := (others => <>);
-                     return;
-                  end if;
-                  Samples (0) := (if At_Index (Data, Where.Position) = '1' then 0 else 1);
-                  Where.Position := Where.Position + 1;
-               elsif Plain then
-                  for C in 0 .. Depth - 1 loop
-                     declare
-                        Value : Big;
-                        Ok    : Boolean;
-                     begin
-                        Read_Number (Data, Where, Max_Maxval, Value, Ok);
-                        if not Ok then
-                           Result := (others => <>);
-                           return;
-                        end if;
-                        Samples (C) := Natural (Value);
-                     end;
-                  end loop;
-               else
-                  for C in 0 .. Depth - 1 loop
-                     if Wide then
-                        Samples (C) := 256 * Natural (Data (Data'First + Offset (Position)))
-                          + Natural (Data (Data'First + Offset (Position + 1)));
-                        Position := Position + 2;
-                     else
-                        Samples (C) := Natural (Data (Data'First + Offset (Position)));
-                        Position := Position + 1;
-                     end if;
-                  end loop;
-               end if;
-               case Head.Pixels is
-                  when Black_And_White | Grey =>
-                     Put (X, Y, To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (0)), 255);
-                  when Grey_Alpha =>
-                     Put (X, Y, To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (0)), To_8 (Samples (1)));
-                  when RGB =>
-                     Put (X, Y, To_8 (Samples (0)), To_8 (Samples (1)), To_8 (Samples (2)), 255);
-                  when RGB_Alpha =>
-                     Put (X, Y, To_8 (Samples (0)), To_8 (Samples (1)), To_8 (Samples (2)), To_8 (Samples (3)));
-               end case;
-            end loop;
-         end loop;
+         Imagelib.Buffers.Fill (Result, W, H, Paint'Access);
+         if not Valid then
+            Result := (others => <>);
+            return;
+         end if;
          Status := Decoded;
       end;
    exception

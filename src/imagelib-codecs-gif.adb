@@ -6,6 +6,8 @@ with Giflib.Limits;
 with Giflib.Results;
 with Giflib.Streams;
 
+with Imagelib.Buffers;
+
 package body Imagelib.Codecs.GIF is
 
    use type Giflib.Decoding.Event_Kind;
@@ -119,17 +121,28 @@ package body Imagelib.Codecs.GIF is
             if not Giflib.Results.Succeeded (Step) then
                Status := Status_Of (Step);
             else
-               Result := Blank (W, H);
-               for Y in 0 .. Frame_H - 1 loop
-                  for X in 0 .. Frame_W - 1 loop
-                     if Left + X < W and then Top + Y < H then
-                        for C in 0 .. 3 loop
-                           Result.Pixels.Replace_Element
-                             (4 * ((Top + Y) * W + Left + X) + C, Byte (Frame (4 * (Y * Frame_W + X) + C + 1)));
-                        end loop;
-                     end if;
-                  end loop;
-               end loop;
+               declare
+                  --  The frame's pixels that lie on the screen, row by row.
+                  procedure Place (Pixels : in out Byte_Array) is
+                     Source  : Giflib.Streams.Byte_Array renames Frame.all;
+                     Columns : constant Integer := Integer'Min (Frame_W, W - Left);
+                     Rows    : constant Integer := Integer'Min (Frame_H, H - Top);
+                  begin
+                     for Y in 0 .. Rows - 1 loop
+                        declare
+                           From : constant Positive := 4 * Y * Frame_W + 1;
+                           To   : constant Ada.Streams.Stream_Element_Offset :=
+                             Ada.Streams.Stream_Element_Offset (4 * ((Top + Y) * W + Left));
+                        begin
+                           for I in 0 .. 4 * Columns - 1 loop
+                              Pixels (To + Ada.Streams.Stream_Element_Offset (I)) := Byte (Source (From + I));
+                           end loop;
+                        end;
+                     end loop;
+                  end Place;
+               begin
+                  Imagelib.Buffers.Fill (Result, W, H, Place'Access);
+               end;
                Status := Decoded;
             end if;
             Free (Frame);

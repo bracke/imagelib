@@ -1,9 +1,8 @@
-with Ada.Unchecked_Deallocation;
-
 with GNAT.CRC32;
 
 with Zlib;
 
+with Imagelib.Buffers;
 with Imagelib.Inflation;
 
 package body Imagelib.Codecs.PNG is
@@ -16,10 +15,6 @@ package body Imagelib.Codecs.PNG is
    --  Positions and sizes are worked out in 64 bits: a header's 31-bit
    --  values multiplied together cannot overflow it.
    subtype Big is Long_Long_Integer;
-
-   type Byte_Array_Access is access Byte_Array;
-
-   procedure Free is new Ada.Unchecked_Deallocation (Byte_Array, Byte_Array_Access);
 
    Signature : constant Byte_Array (0 .. 7) := [16#89#, 16#50#, 16#4E#, 16#47#, 16#0D#, 16#0A#, 16#1A#, 16#0A#];
 
@@ -168,8 +163,8 @@ package body Imagelib.Codecs.PNG is
       Seen_IDAT  : Boolean := False;
       Ended      : Boolean := False;
       Position   : Big := After_Header;
-      Raw        : Byte_Array_Access;
-      Stream     : Byte_Array_Access;
+      Raw        : Imagelib.Buffers.Byte_Array_Access;
+      Stream     : Imagelib.Buffers.Byte_Array_Access;
    begin
       Result := (others => <>);
       Read_Header (Data, Head, Status);
@@ -291,6 +286,13 @@ package body Imagelib.Codecs.PNG is
             return;
          end if;
 
+         --  Deflate gives at most 1032 bytes for each it takes (a 258-byte
+         --  match in two bits): a stream too short for Size is refused before
+         --  anything is made for it.
+         if Size > 1032 * Compressed then
+            return;
+         end if;
+
          --  The IDAT payloads, joined, inflated to exactly Size bytes: a
          --  stream that would give more stops the moment it does.
          Stream := new Byte_Array (1 .. Offset (Compressed));
@@ -312,23 +314,23 @@ package body Imagelib.Codecs.PNG is
             end loop;
          end;
          declare
-            Inflated : Byte_Vectors.Vector;
-            Ok       : Boolean;
+            Last : Offset;
+            Ok   : Boolean;
          begin
-            Imagelib.Inflation.Inflate (Stream.all, Zlib.Zlib_Header, Natural (Size), Inflated, Ok);
-            Free (Stream);
-            if not Ok or else Big (Inflated.Length) /= Size then
+            Raw := new Byte_Array (0 .. Offset (Size) - 1);
+            Imagelib.Inflation.Inflate (Stream.all, Zlib.Zlib_Header, Raw.all, Last, Ok);
+            Imagelib.Buffers.Free (Stream);
+            if not Ok or else Last /= Raw'Last then
+               Imagelib.Buffers.Free (Raw);
                return;
             end if;
-            Raw := new Byte_Array (0 .. Offset (Size) - 1);
-            for I in Raw'Range loop
-               Raw (I) := Inflated (Natural (I));
-            end loop;
          end;
 
-         Result := Blank (Head.Width, Head.Height);
          declare
+            R     : Byte_Array renames Raw.all;
             Start : Big := 0;
+            Width : constant Offset := Offset (Head.Width);
+            Valid : Boolean := True;
 
             --  A sample at Depth bits brought to 8: low depths by exact
             --  multiples, 16 bits rounded.
@@ -342,22 +344,21 @@ package body Imagelib.Codecs.PNG is
 
             --  Sample Channel of pixel Column in the row whose bytes start at
             --  Line.
-            function Sample (Line : Big; Column, Channel : Natural) return Natural is
+            function Sample (Line : Offset; Column, Channel : Natural) return Natural is
             begin
                case Head.Depth is
                   when 8 =>
-                     return Natural (Raw (Offset (Line) + Offset (Column * Channels (Head.Colour) + Channel)));
+                     return Natural (R (Line + Offset (Column * Channels (Head.Colour) + Channel)));
                   when 16 =>
                      declare
-                        At_Byte : constant Offset :=
-                          Offset (Line) + 2 * Offset (Column * Channels (Head.Colour) + Channel);
+                        At_Byte : constant Offset := Line + 2 * Offset (Column * Channels (Head.Colour) + Channel);
                      begin
-                        return 256 * Natural (Raw (At_Byte)) + Natural (Raw (At_Byte + 1));
+                        return 256 * Natural (R (At_Byte)) + Natural (R (At_Byte + 1));
                      end;
                   when others =>
                      declare
                         Bit   : constant Big := Big (Column) * Big (Head.Depth);
-                        Value : constant Natural := Natural (Raw (Offset (Line + Bit / 8)));
+                        Value : constant Natural := Natural (R (Line + Offset (Bit / 8)));
                         Shift : constant Natural := 8 - Head.Depth - Natural (Bit mod 8);
                      begin
                         return (Value / 2 ** Shift) mod 2 ** Head.Depth;
@@ -365,123 +366,186 @@ package body Imagelib.Codecs.PNG is
                end case;
             end Sample;
 
-            procedure Put (X, Y : Natural; R, G, B, A : Byte) is
-               At_Pixel : constant Natural := 4 * (Y * Head.Width + X);
+            --  The Paeth predictor of a byte from its left (A), upper (B)
+            --  and upper-left (C) neighbours.
+            function Paeth (A, B, C : Byte) return Byte is
+               P  : constant Integer := Integer (A) + Integer (B) - Integer (C);
+               PA : constant Natural := abs (P - Integer (A));
+               PB : constant Natural := abs (P - Integer (B));
+               PC : constant Natural := abs (P - Integer (C));
             begin
-               Result.Pixels.Replace_Element (At_Pixel, R);
-               Result.Pixels.Replace_Element (At_Pixel + 1, G);
-               Result.Pixels.Replace_Element (At_Pixel + 2, B);
-               Result.Pixels.Replace_Element (At_Pixel + 3, A);
-            end Put;
+               return (if PA <= PB and then PA <= PC then A elsif PB <= PC then B else C);
+            end Paeth;
 
             --  Undo the filters of a pass's Rows rows of Stride bytes (the
             --  filter byte first), in place: each row's prior row is the one
-            --  before it, already unfiltered.
+            --  before it, already unfiltered. Byte arithmetic is modulo 256,
+            --  as the filters are; a pass's first row has a prior row of
+            --  zeros, and a row's first pixel a left neighbour of zeros.
             function Unfilter (Rows : Natural; Stride : Big) return Boolean is
+               Length : constant Offset := Offset (Stride) - 1;
             begin
                for Row in 0 .. Big (Rows) - 1 loop
                   declare
-                     Kind  : constant Byte := Raw (Offset (Start + Row * Stride));
+                     Kind  : constant Byte := R (Offset (Start + Row * Stride));
                      Line  : constant Offset := Offset (Start + Row * Stride + 1);
                      Prior : constant Offset := Line - Offset (Stride);
+                     Lead  : constant Offset := Offset'Min (Step, Length);
+                     Upper : constant Boolean := Row > 0;
                   begin
-                     if Kind > 4 then
-                        return False;
-                     end if;
-                     for I in 0 .. Offset (Stride) - 2 loop
-                        declare
-                           A : constant Byte := (if I >= Step then Raw (Line + I - Step) else 0);
-                           B : constant Byte := (if Row > 0 then Raw (Prior + I) else 0);
-                           C : constant Byte := (if Row > 0 and then I >= Step then Raw (Prior + I - Step) else 0);
-                           Predicted : Byte;
-                        begin
-                           case Kind is
-                              when 0 => Predicted := 0;
-                              when 1 => Predicted := A;
-                              when 2 => Predicted := B;
-                              when 3 => Predicted := Byte ((Natural (A) + Natural (B)) / 2);
-                              when others =>
-                                 declare
-                                    P  : constant Integer := Integer (A) + Integer (B) - Integer (C);
-                                    PA : constant Natural := abs (P - Integer (A));
-                                    PB : constant Natural := abs (P - Integer (B));
-                                    PC : constant Natural := abs (P - Integer (C));
-                                 begin
-                                    Predicted := (if PA <= PB and then PA <= PC then A elsif PB <= PC then B else C);
-                                 end;
-                           end case;
-                           --  Byte arithmetic is modulo 256, as the filters are.
-                           Raw (Line + I) := Raw (Line + I) + Predicted;
-                        end;
-                     end loop;
+                     case Kind is
+                        when 0 =>
+                           null;
+                        when 1 =>
+                           for I in Line + Lead .. Line + Length - 1 loop
+                              R (I) := R (I) + R (I - Step);
+                           end loop;
+                        when 2 =>
+                           if Upper then
+                              for I in Line .. Line + Length - 1 loop
+                                 R (I) := R (I) + R (I - Offset (Stride));
+                              end loop;
+                           end if;
+                        when 3 =>
+                           if Upper then
+                              for I in Line .. Line + Lead - 1 loop
+                                 R (I) := R (I) + R (I - Offset (Stride)) / 2;
+                              end loop;
+                              for I in Line + Lead .. Line + Length - 1 loop
+                                 R (I) :=
+                                   R (I) + Byte ((Natural (R (I - Step)) + Natural (R (I - Offset (Stride)))) / 2);
+                              end loop;
+                           else
+                              for I in Line + Lead .. Line + Length - 1 loop
+                                 R (I) := R (I) + R (I - Step) / 2;
+                              end loop;
+                           end if;
+                        when 4 =>
+                           if Upper then
+                              --  No left neighbour: Paeth (0, B, 0) is B.
+                              for I in Line .. Line + Lead - 1 loop
+                                 R (I) := R (I) + R (I - Offset (Stride));
+                              end loop;
+                              for I in Line + Lead .. Line + Length - 1 loop
+                                 R (I) := R (I) + Paeth (R (I - Step), R (Prior + (I - Line)),
+                                                         R (Prior + (I - Line) - Step));
+                              end loop;
+                           else
+                              --  No upper neighbours: Paeth (A, 0, 0) is A.
+                              for I in Line + Lead .. Line + Length - 1 loop
+                                 R (I) := R (I) + R (I - Step);
+                              end loop;
+                           end if;
+                        when others =>
+                           return False;
+                     end case;
                   end;
                end loop;
                return True;
             end Unfilter;
 
-            --  Pixel Column of the row at Line, put at X, Y.
-            procedure Convert (Line : Big; Column, X, Y : Natural) is
-               V : constant Natural := Sample (Line, Column, 0);
-            begin
-               case Head.Colour is
-                  when 0 =>
-                     Put (X, Y, To_8 (V), To_8 (V), To_8 (V), (if Key_Set and then V = Key (0) then 0 else 255));
-                  when 2 =>
-                     declare
-                        G : constant Natural := Sample (Line, Column, 1);
-                        B : constant Natural := Sample (Line, Column, 2);
-                     begin
-                        Put (X, Y, To_8 (V), To_8 (G), To_8 (B),
-                             (if Key_Set and then V = Key (0) and then G = Key (1) and then B = Key (2) then 0
-                              else 255));
-                     end;
-                  when 3 =>
-                     --  An index past the palette is opaque black, as libpng
-                     --  gives it.
-                     if V < Colours then
-                        Put (X, Y, Palette (V, 0), Palette (V, 1), Palette (V, 2), Palette (V, 3));
-                     else
-                        Put (X, Y, 0, 0, 0, 255);
-                     end if;
-                  when 4 =>
-                     Put (X, Y, To_8 (V), To_8 (V), To_8 (V), To_8 (Sample (Line, Column, 1)));
-                  when others =>
-                     Put (X, Y, To_8 (V), To_8 (Sample (Line, Column, 1)), To_8 (Sample (Line, Column, 2)),
-                          To_8 (Sample (Line, Column, 3)));
-               end case;
-            end Convert;
-         begin
-            for P of Passes loop
-               declare
-                  Columns : constant Natural := Pass_Size (Head.Width, P.X0, P.DX);
-                  Rows    : constant Natural := Pass_Size (Head.Height, P.Y0, P.DY);
-                  Stride  : constant Big := 1 + Row_Bytes (Columns, Bits);
+            procedure Paint (Pixels : in out Byte_Array) is
+
+               procedure Put (X, Y : Natural; Red, Green, Blue, Alpha : Byte) with Inline is
+                  At_Pixel : constant Offset := 4 * (Offset (Y) * Width + Offset (X));
                begin
-                  if Columns > 0 and then Rows > 0 then
-                     if not Unfilter (Rows, Stride) then
-                        Free (Raw);
-                        Result := (others => <>);
-                        return;
-                     end if;
-                     for Row in 0 .. Rows - 1 loop
-                        for Column in 0 .. Columns - 1 loop
-                           Convert (Start + Big (Row) * Stride + 1, Column, P.X0 + Column * P.DX, P.Y0 + Row * P.DY);
+                  Pixels (At_Pixel) := Red;
+                  Pixels (At_Pixel + 1) := Green;
+                  Pixels (At_Pixel + 2) := Blue;
+                  Pixels (At_Pixel + 3) := Alpha;
+               end Put;
+
+               --  Pixel Column of the row at Line, put at X, Y.
+               procedure Convert (Line : Offset; Column, X, Y : Natural) is
+                  V : constant Natural := Sample (Line, Column, 0);
+               begin
+                  case Head.Colour is
+                     when 0 =>
+                        Put (X, Y, To_8 (V), To_8 (V), To_8 (V), (if Key_Set and then V = Key (0) then 0 else 255));
+                     when 2 =>
+                        declare
+                           G : constant Natural := Sample (Line, Column, 1);
+                           B : constant Natural := Sample (Line, Column, 2);
+                        begin
+                           Put (X, Y, To_8 (V), To_8 (G), To_8 (B),
+                                (if Key_Set and then V = Key (0) and then G = Key (1) and then B = Key (2) then 0
+                                 else 255));
+                        end;
+                     when 3 =>
+                        --  An index past the palette is opaque black, as
+                        --  libpng gives it.
+                        if V < Colours then
+                           Put (X, Y, Palette (V, 0), Palette (V, 1), Palette (V, 2), Palette (V, 3));
+                        else
+                           Put (X, Y, 0, 0, 0, 255);
+                        end if;
+                     when 4 =>
+                        Put (X, Y, To_8 (V), To_8 (V), To_8 (V), To_8 (Sample (Line, Column, 1)));
+                     when others =>
+                        Put (X, Y, To_8 (V), To_8 (Sample (Line, Column, 1)), To_8 (Sample (Line, Column, 2)),
+                             To_8 (Sample (Line, Column, 3)));
+                  end case;
+               end Convert;
+            begin
+               for P of Passes loop
+                  declare
+                     Columns : constant Natural := Pass_Size (Head.Width, P.X0, P.DX);
+                     Rows    : constant Natural := Pass_Size (Head.Height, P.Y0, P.DY);
+                     Stride  : constant Big := 1 + Row_Bytes (Columns, Bits);
+                  begin
+                     if Columns > 0 and then Rows > 0 then
+                        if not Unfilter (Rows, Stride) then
+                           Valid := False;
+                           return;
+                        end if;
+                        for Row in 0 .. Rows - 1 loop
+                           declare
+                              Line : constant Offset := Offset (Start + Big (Row) * Stride + 1);
+                              Y    : constant Natural := P.Y0 + Row * P.DY;
+                              Into : constant Offset := 4 * (Offset (Y) * Width + Offset (P.X0));
+                           begin
+                              if Head.Depth = 8 and then Head.Colour = 6 and then P.DX = 1 then
+                                 --  RGBA already: the row as it stands.
+                                 Pixels (Into .. Into + 4 * Offset (Columns) - 1) :=
+                                   R (Line .. Line + 4 * Offset (Columns) - 1);
+                              elsif Head.Depth = 8 and then Head.Colour = 2 and then not Key_Set then
+                                 for Column in 0 .. Offset (Columns) - 1 loop
+                                    declare
+                                       From : constant Offset := Line + 3 * Column;
+                                       To   : constant Offset := Into + 4 * Offset (P.DX) * Column;
+                                    begin
+                                       Pixels (To .. To + 2) := R (From .. From + 2);
+                                       Pixels (To + 3) := 255;
+                                    end;
+                                 end loop;
+                              else
+                                 for Column in 0 .. Columns - 1 loop
+                                    Convert (Line, Column, P.X0 + Column * P.DX, Y);
+                                 end loop;
+                              end if;
+                           end;
                         end loop;
-                     end loop;
-                     Start := Start + Big (Rows) * Stride;
-                  end if;
-               end;
-            end loop;
+                        Start := Start + Big (Rows) * Stride;
+                     end if;
+                  end;
+               end loop;
+            end Paint;
+         begin
+            Imagelib.Buffers.Fill (Result, Head.Width, Head.Height, Paint'Access);
+            Imagelib.Buffers.Free (Raw);
+            if not Valid then
+               Result := (others => <>);
+               return;
+            end if;
          end;
-         Free (Raw);
          Status := Decoded;
       end;
    exception
       --  Every index above is checked against what the header and the chunk
       --  walk allow; this is for what a check missed, never to escape.
       when others =>
-         Free (Raw);
-         Free (Stream);
+         Imagelib.Buffers.Free (Raw);
+         Imagelib.Buffers.Free (Stream);
          Result := (others => <>);
          Status := Malformed;
    end Decode;

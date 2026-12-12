@@ -1,8 +1,8 @@
-with Ada.Containers;
 with Ada.Unchecked_Deallocation;
 
 with Zlib;
 
+with Imagelib.Buffers;
 with Imagelib.Codecs.JPEG;
 with Imagelib.Codecs.TIFF.LZW;
 with Imagelib.Inflation;
@@ -579,17 +579,11 @@ package body Imagelib.Codecs.TIFF is
             end;
          when others =>
             declare
-               Inflated : Byte_Vectors.Vector;
-               Ok       : Boolean;
+               Last : Offset;
+               Ok   : Boolean;
             begin
-               Imagelib.Inflation.Inflate (Raw, Zlib.Zlib_Header, Output'Length, Inflated, Ok);
-               if not Ok or else Big (Inflated.Length) < Needed then
-                  return False;
-               end if;
-               for I in 0 .. Natural (Needed) - 1 loop
-                  Output (Output'First + Offset (I)) := Inflated (I);
-               end loop;
-               return True;
+               Imagelib.Inflation.Inflate (Raw, Zlib.Zlib_Header, Output, Last, Ok);
+               return Ok and then Big (Last - Output'First + 1) >= Needed;
             end;
       end case;
    end Expand;
@@ -694,57 +688,62 @@ package body Imagelib.Codecs.TIFF is
          end;
       end if;
 
-      Result.Width  := Natural (L.Width);
-      Result.Height := Natural (L.Height);
-      Result.Pixels.Set_Length (Ada.Containers.Count_Type (4 * Pixels));
-      for P in 0 .. Pixels - 1 loop
-         declare
-            At_P    : constant Offset := Store'First + Offset (P) * Offset (L.Kept);
-            R, G, B : Byte;
-            A       : Byte := 255;
+      declare
+         --  Each pixel's kept channels to RGBA.
+         procedure Paint (Target : in out Byte_Array) is
          begin
-            case L.Photometric is
-               when 0 | 1 =>
-                  G := Scaled (Store (At_P), L.Bits);
-                  if L.Photometric = 0 then
-                     G := 255 - G;
+            for P in 0 .. Pixels - 1 loop
+               declare
+                  At_P    : constant Offset := Store'First + Offset (P) * Offset (L.Kept);
+                  R, G, B : Byte;
+                  A       : Byte := 255;
+               begin
+                  case L.Photometric is
+                     when 0 | 1 =>
+                        G := Scaled (Store (At_P), L.Bits);
+                        if L.Photometric = 0 then
+                           G := 255 - G;
+                        end if;
+                        R := G;
+                        B := G;
+                     when 3 =>
+                        R := Red (Store (At_P));
+                        G := Green (Store (At_P));
+                        B := Blue (Store (At_P));
+                     when 5 =>
+                        R := Ink (Store (At_P), Store (At_P + 3));
+                        G := Ink (Store (At_P + 1), Store (At_P + 3));
+                        B := Ink (Store (At_P + 2), Store (At_P + 3));
+                     when others =>
+                        R := Scaled (Store (At_P), L.Bits);
+                        G := Scaled (Store (At_P + 1), L.Bits);
+                        B := Scaled (Store (At_P + 2), L.Bits);
+                  end case;
+                  if L.Alpha /= None then
+                     A := Scaled (Store (At_P + Offset (L.Colour)), L.Bits);
                   end if;
-                  R := G;
-                  B := G;
-               when 3 =>
-                  R := Red (Store (At_P));
-                  G := Green (Store (At_P));
-                  B := Blue (Store (At_P));
-               when 5 =>
-                  R := Ink (Store (At_P), Store (At_P + 3));
-                  G := Ink (Store (At_P + 1), Store (At_P + 3));
-                  B := Ink (Store (At_P + 2), Store (At_P + 3));
-               when others =>
-                  R := Scaled (Store (At_P), L.Bits);
-                  G := Scaled (Store (At_P + 1), L.Bits);
-                  B := Scaled (Store (At_P + 2), L.Bits);
-            end case;
-            if L.Alpha /= None then
-               A := Scaled (Store (At_P + Offset (L.Colour)), L.Bits);
-            end if;
-            if L.Alpha = Premultiplied then
-               --  Back to straight alpha, rounding down as PIL does.
-               if A = 0 then
-                  R := 0;
-                  G := 0;
-                  B := 0;
-               elsif A < 255 then
-                  R := Byte (Natural'Min (255, Natural (R) * 255 / Natural (A)));
-                  G := Byte (Natural'Min (255, Natural (G) * 255 / Natural (A)));
-                  B := Byte (Natural'Min (255, Natural (B) * 255 / Natural (A)));
-               end if;
-            end if;
-            Result.Pixels.Replace_Element (4 * P, R);
-            Result.Pixels.Replace_Element (4 * P + 1, G);
-            Result.Pixels.Replace_Element (4 * P + 2, B);
-            Result.Pixels.Replace_Element (4 * P + 3, A);
-         end;
-      end loop;
+                  if L.Alpha = Premultiplied then
+                     --  Back to straight alpha, rounding down as PIL does.
+                     if A = 0 then
+                        R := 0;
+                        G := 0;
+                        B := 0;
+                     elsif A < 255 then
+                        R := Byte (Natural'Min (255, Natural (R) * 255 / Natural (A)));
+                        G := Byte (Natural'Min (255, Natural (G) * 255 / Natural (A)));
+                        B := Byte (Natural'Min (255, Natural (B) * 255 / Natural (A)));
+                     end if;
+                  end if;
+                  Target (4 * Offset (P)) := R;
+                  Target (4 * Offset (P) + 1) := G;
+                  Target (4 * Offset (P) + 2) := B;
+                  Target (4 * Offset (P) + 3) := A;
+               end;
+            end loop;
+         end Paint;
+      begin
+         Imagelib.Buffers.Fill (Result, Natural (L.Width), Natural (L.Height), Paint'Access);
+      end;
    end Convert;
 
    ---------------------------------------------------------------------------

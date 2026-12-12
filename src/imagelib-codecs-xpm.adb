@@ -3,6 +3,7 @@ with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
 
+with Imagelib.Buffers;
 with Imagelib.Codecs.XPM.Colour_Names;
 
 package body Imagelib.Codecs.XPM is
@@ -300,33 +301,53 @@ package body Imagelib.Codecs.XPM is
          end;
       end loop;
 
-      Result := Blank (W, H);
-      for Y in 0 .. H - 1 loop
-         Next_String (Data, Where, Line, Found);
-         if not Found or else Big (Length (Line)) < Big (W) * Big (Per_Pixel) then
-            Result := (others => <>);
-            return;
-         end if;
-         declare
-            Text : constant String := To_String (Line);
+      declare
+         Valid : Boolean := True;
+
+         --  The pixel rows, each pixel's characters looked up in the table;
+         --  Valid False when a row is short or names no colour.
+         procedure Paint (Pixels : in out Byte_Array) is
          begin
-            for X in 0 .. W - 1 loop
+            for Y in 0 .. H - 1 loop
+               Next_String (Data, Where, Line, Found);
+               if not Found or else Big (Length (Line)) < Big (W) * Big (Per_Pixel) then
+                  Valid := False;
+                  return;
+               end if;
                declare
-                  Key   : constant String :=
-                    Text (Text'First + X * Per_Pixel .. Text'First + X * Per_Pixel + Per_Pixel - 1);
-                  Place : constant Colour_Maps.Cursor := Table.Find (Key);
+                  Text : constant String := To_String (Line);
                begin
-                  if not Colour_Maps.Has_Element (Place) then
-                     Result := (others => <>);
-                     return;  --  a pixel with no colour defined
-                  end if;
-                  for C in 0 .. 3 loop
-                     Result.Pixels.Replace_Element (4 * (Y * W + X) + C, Colour_Maps.Element (Place) (C));
+                  for X in 0 .. W - 1 loop
+                     declare
+                        Key   : constant String :=
+                          Text (Text'First + X * Per_Pixel .. Text'First + X * Per_Pixel + Per_Pixel - 1);
+                        Place : constant Colour_Maps.Cursor := Table.Find (Key);
+                     begin
+                        if not Colour_Maps.Has_Element (Place) then
+                           Valid := False;
+                           return;  --  a pixel with no colour defined
+                        end if;
+                        declare
+                           Colour : constant RGBA := Colour_Maps.Element (Place);
+                           At_X   : constant Ada.Streams.Stream_Element_Offset :=
+                             Ada.Streams.Stream_Element_Offset (4 * (Y * W + X));
+                        begin
+                           for C in 0 .. 3 loop
+                              Pixels (At_X + Ada.Streams.Stream_Element_Offset (C)) := Colour (C);
+                           end loop;
+                        end;
+                     end;
                   end loop;
                end;
             end loop;
-         end;
-      end loop;
+         end Paint;
+      begin
+         Imagelib.Buffers.Fill (Result, W, H, Paint'Access);
+         if not Valid then
+            Result := (others => <>);
+            return;
+         end if;
+      end;
       Status := Decoded;
    exception
       --  Every index above is checked against the data; this is for what a

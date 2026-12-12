@@ -8,7 +8,11 @@ with Jpeglib.Metadata;
 with Jpeglib.Results;
 with Jpeglib.Streams;
 
+with Imagelib.Buffers;
+
 package body Imagelib.Codecs.JPEG is
+
+   use type Ada.Streams.Stream_Element_Offset;
 
    use type Jpeglib.Errors.Error_Code;
 
@@ -188,12 +192,16 @@ package body Imagelib.Codecs.JPEG is
                Status := Status_Of (Step);
                return;
             end if;
-            Result.Width  := W;
-            Result.Height := H;
-            Result.Pixels.Set_Length (Ada.Containers.Count_Type (Bytes));
-            for I in 0 .. Bytes - 1 loop
-               Result.Pixels.Replace_Element (I, Byte (Pixels (I + 1)));
-            end loop;
+            declare
+               procedure Copy (Target : in out Byte_Array) is
+               begin
+                  for I in Target'Range loop
+                     Target (I) := Byte (Pixels (Positive (I + 1)));
+                  end loop;
+               end Copy;
+            begin
+               Imagelib.Buffers.Fill (Result, W, H, Copy'Access);
+            end;
             Free (Pixels);
             Turn   := Turn_Of (Info);
             Status := Decoded;
@@ -222,7 +230,6 @@ package body Imagelib.Codecs.JPEG is
       Output     : in out Byte_Array;
       Status     : out Outcome)
    is
-      use type Ada.Streams.Stream_Element_Offset;
       use type Ada.Streams.Stream_Element;
 
       subtype Offset is Ada.Streams.Stream_Element_Offset;

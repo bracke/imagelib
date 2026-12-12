@@ -1,0 +1,20 @@
+# imagelib
+
+Native Ada 2022 image decoding, with no C library: PNG, JPEG (through
+[jpeglib](../jpeglib)), GIF (through [giflib](../giflib)), BMP, ICO, PNM, XPM,
+TIFF and WebP, and SVG at icon grade, to straight-alpha RGBA scaled to the size
+asked for. It replaces gdk-pixbuf in launcher and files.
+
+```ada
+Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);
+```
+
+Every decode is bounded (`Imagelib.Limits`): an image declaring more pixels
+than allowed is refused from its header, before anything is allocated, and
+nothing raises on bad input -- the `Outcome` says what happened.
+
+- `alr build` builds the library; `alr test` builds and runs the suite in
+  `tests/`.
+- Test fixtures' expected pixels come from independent decoders (PIL, and
+  gdk-pixbuf with librsvg for SVG) through `tests/make_expected.py`; those are
+  test-time tools only.

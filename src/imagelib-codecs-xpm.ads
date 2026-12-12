@@ -1,0 +1,22 @@
+--  XPM3 (X PixMap), the C-source text format of old icons: its colours by name
+--  (X11 colour names), #RGB hex and None.
+package Imagelib.Codecs.XPM is
+
+   --  The size the image declares, from its header alone.
+   --
+   --  @param Data The encoded image.
+   --  @param Width The declared width when True.
+   --  @param Height The declared height when True.
+   --  @return True when the header was read.
+   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean;
+
+   --  Decode the image at its own size to RGBA (Imagelib.Image's layout).
+   --  A header over Bounds is Over_Limit before anything is allocated.
+   --
+   --  @param Data The encoded image.
+   --  @param Bounds What the decode may cost.
+   --  @param Result The pixels when Status is Decoded; empty otherwise.
+   --  @param Status How the decode went.
+   procedure Decode (Data : Byte_Array; Bounds : Limits; Result : out Image; Status : out Outcome);
+
+end Imagelib.Codecs.XPM;

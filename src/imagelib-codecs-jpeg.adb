@@ -1,0 +1,171 @@
+with Ada.Unchecked_Deallocation;
+
+with Jpeglib.Decoding;
+with Jpeglib.Errors;
+with Jpeglib.Images;
+with Jpeglib.Limits;
+with Jpeglib.Results;
+with Jpeglib.Streams;
+
+package body Imagelib.Codecs.JPEG is
+
+   use type Jpeglib.Errors.Error_Code;
+
+   type Copy_Access is access Jpeglib.Streams.Byte_Array;
+
+   procedure Free is new Ada.Unchecked_Deallocation (Jpeglib.Streams.Byte_Array, Copy_Access);
+   procedure Free is new Ada.Unchecked_Deallocation
+     (Jpeglib.Streams.Byte_Array, Jpeglib.Streams.Byte_Array_Access);
+
+   --  Data as jpeglib's bytes, on the heap (a photo is too large for a
+   --  stack), for its memory source to read.
+   function Copy_Of (Data : Byte_Array) return Copy_Access is
+      Result : constant Copy_Access := new Jpeglib.Streams.Byte_Array (1 .. Data'Length);
+      I      : Positive := 1;
+   begin
+      for B of Data loop
+         Result (I) := Jpeglib.Byte (B);
+         I := I + 1;
+      end loop;
+      return Result;
+   end Copy_Of;
+
+   --  What jpeglib's failure is in imagelib's terms.
+   function Status_Of (Step : Jpeglib.Results.Result) return Outcome is
+      Code : constant Jpeglib.Errors.Error_Code := Step.First_Error.Code;
+   begin
+      if Code in Jpeglib.Errors.Pixel_Count_Exceeded | Jpeglib.Errors.Output_Limit_Exceeded then
+         return Over_Limit;
+      elsif Code = Jpeglib.Errors.Unsupported_Feature then
+         return Unsupported;
+      end if;
+      return Malformed;
+   end Status_Of;
+
+   --  The limits jpeglib decodes under: the source's pixels as Bounds allow,
+   --  its own buffers a generous multiple of the output.
+   function Limits_For (Bounds : Limits) return Jpeglib.Limits.Limit_Set is
+      Pixels : constant Long_Long_Integer := Long_Long_Integer (Bounds.Max_Source_Pixels);
+   begin
+      return
+        (Jpeglib.Limits.Default_Limits with delta
+           Max_Pixels           => Jpeglib.Pixel_Count (Pixels),
+           Max_Output_Bytes     => Jpeglib.Byte_Count (4 * Pixels),
+           Max_Allocation_Bytes => Jpeglib.Byte_Count (8 * 4 * Pixels + 1_048_576),
+           Max_Coefficient_Bytes => Jpeglib.Byte_Count (8 * 4 * Pixels + 1_048_576));
+   end Limits_For;
+
+   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
+      Storage : Copy_Access := Copy_Of (Data);
+      Input   : aliased Jpeglib.Streams.Memory_Source;
+      Decoder : Jpeglib.Decoding.Decoder;
+      Read    : Jpeglib.Results.Result;
+   begin
+      Width  := 0;
+      Height := 0;
+      Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
+      Jpeglib.Decoding.Initialize (Decoder, Input'Access);
+      Read := Jpeglib.Decoding.Read_Header (Decoder);
+      if Jpeglib.Results.Succeeded (Read) then
+         declare
+            Info : constant Jpeglib.Decoding.Image_Info := Jpeglib.Decoding.Header (Decoder);
+         begin
+            if Info.Height_Defined then
+               Width  := Natural (Info.Width);
+               Height := Natural (Info.Height);
+            end if;
+         end;
+      end if;
+      Jpeglib.Decoding.Finalize (Decoder);
+      Free (Storage);
+      return Width > 0 and then Height > 0;
+   exception
+      --  A header jpeglib cannot read is no extent; nothing is held.
+      when others =>
+         Jpeglib.Decoding.Finalize (Decoder);
+         Free (Storage);
+         Width  := 0;
+         Height := 0;
+         return False;
+   end Extent;
+
+   procedure Decode (Data : Byte_Array; Bounds : Limits; Result : out Image; Status : out Outcome) is
+      Storage : Copy_Access := Copy_Of (Data);
+      Pixels  : Jpeglib.Streams.Byte_Array_Access;
+      Input   : aliased Jpeglib.Streams.Memory_Source;
+      Decoder : Jpeglib.Decoding.Decoder;
+      Step : Jpeglib.Results.Result;
+   begin
+      Result := (others => <>);
+      Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
+      Jpeglib.Decoding.Initialize
+        (Decoder, Input'Access,
+         (Output_Format => Jpeglib.Images.RGBA_32, Alpha_Fill => 255, others => <>),
+         Limits_For (Bounds));
+      Step := Jpeglib.Decoding.Read_Header (Decoder);
+      if not Jpeglib.Results.Succeeded (Step) then
+         Status := Status_Of (Step);
+         Jpeglib.Decoding.Finalize (Decoder);
+         return;
+      end if;
+
+      declare
+         Info : constant Jpeglib.Decoding.Image_Info := Jpeglib.Decoding.Header (Decoder);
+      begin
+         if not Info.Height_Defined then
+            --  A height a later DNL marker gives: nothing could be sized now.
+            Status := Unsupported;
+            Jpeglib.Decoding.Finalize (Decoder);
+            Free (Storage);
+            return;
+         elsif not Within (Natural (Info.Width), Natural (Info.Height), Bounds) then
+            Status := Over_Limit;
+            Jpeglib.Decoding.Finalize (Decoder);
+            Free (Storage);
+            return;
+         end if;
+         declare
+            W      : constant Natural := Natural (Info.Width);
+            H      : constant Natural := Natural (Info.Height);
+            Bytes  : constant Natural := 4 * W * H;
+            View   : Jpeglib.Images.Mutable_Image_View :=
+              (Descriptor =>
+                 (Width            => Info.Width,
+                  Height           => Info.Height,
+                  Format           => Jpeglib.Images.RGBA_32,
+                  Stride           => Jpeglib.Row_Stride (4 * W),
+                  Accessible_Bytes => Jpeglib.Byte_Count (Bytes)),
+               Storage => null);
+         begin
+            Pixels := new Jpeglib.Streams.Byte_Array (1 .. Bytes);
+            View.Storage := Pixels;
+            Step := Jpeglib.Decoding.Decode_Image (Decoder, View);
+            Jpeglib.Decoding.Finalize (Decoder);
+            Free (Storage);
+            if not Jpeglib.Results.Succeeded (Step) then
+               Free (Pixels);
+               Status := Status_Of (Step);
+               return;
+            end if;
+            Result.Width  := W;
+            Result.Height := H;
+            Result.Pixels.Set_Length (Ada.Containers.Count_Type (Bytes));
+            for I in 0 .. Bytes - 1 loop
+               Result.Pixels.Replace_Element (I, Byte (Pixels (I + 1)));
+            end loop;
+            Free (Pixels);
+            Status := Decoded;
+         end;
+      end;
+   exception
+      --  jpeglib reports through its results; anything raised is a file it
+      --  could not survive, which is a malformed one.
+      when others =>
+         Jpeglib.Decoding.Finalize (Decoder);
+         Free (Storage);
+         Free (Pixels);
+         Result := (others => <>);
+         Status := Malformed;
+   end Decode;
+
+end Imagelib.Codecs.JPEG;

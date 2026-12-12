@@ -1,0 +1,538 @@
+with Ada.Directories;
+with Ada.Streams.Stream_IO;
+
+with Zlib;
+
+with Imagelib.Codecs.BMP;
+with Imagelib.Codecs.GIF;
+with Imagelib.Codecs.ICO;
+with Imagelib.Inflation;
+with Imagelib.Codecs.JPEG;
+with Imagelib.Codecs.PNG;
+with Imagelib.Codecs.PNM;
+with Imagelib.Codecs.SVG;
+with Imagelib.Codecs.TIFF;
+with Imagelib.Codecs.WebP;
+with Imagelib.Codecs.XPM;
+
+package body Imagelib is
+
+   use type Ada.Streams.Stream_Element_Offset;
+   use type Ada.Streams.Stream_Element;
+
+   subtype Offset is Ada.Streams.Stream_Element_Offset;
+
+   --  The size an SVG is drawn at when it declares none and none was asked.
+   Default_SVG_Side : constant := 256;
+
+   function Blank (Width, Height : Natural) return Image is
+      Result : Image;
+   begin
+      Result.Width  := Width;
+      Result.Height := Height;
+      Result.Pixels := Byte_Vectors.To_Vector (0, Ada.Containers.Count_Type (4 * Width * Height));
+      return Result;
+   end Blank;
+
+   ---------------------------------------------------------------------------
+   --  Detection
+   ---------------------------------------------------------------------------
+
+   function Starts_With (Data : Byte_Array; Prefix : String) return Boolean is
+     (Data'Length >= Prefix'Length
+      and then (for all I in Prefix'Range =>
+                  Data (Data'First + Offset (I - Prefix'First)) = Character'Pos (Prefix (I))));
+
+   function At_Offset (Data : Byte_Array; Index : Natural) return Natural is
+     (if Index < Data'Length then Natural (Data (Data'First + Offset (Index))) else 256);
+
+   --  Whether text, after a byte-order mark, white space, an XML
+   --  declaration, a doctype and comments, opens an svg element.
+   function Opens_SVG (Data : Byte_Array) return Boolean is
+      Limit : constant Natural := Natural'Min (Data'Length, 4096);
+      I     : Natural := 0;
+
+      function C (K : Natural) return Character is
+        (if K < Limit then Character'Val (At_Offset (Data, K)) else ASCII.NUL);
+
+      function Here (Text : String) return Boolean is
+        (for all J in Text'Range => C (I + J - Text'First) = Text (J));
+
+      --  Move past Text's first occurrence; False when it does not occur.
+      function Skip_Past (Text : String) return Boolean is
+      begin
+         while I < Limit loop
+            if Here (Text) then
+               I := I + Text'Length;
+               return True;
+            end if;
+            I := I + 1;
+         end loop;
+         return False;
+      end Skip_Past;
+   begin
+      if Here ([Character'Val (16#EF#), Character'Val (16#BB#), Character'Val (16#BF#)]) then
+         I := 3;
+      end if;
+      loop
+         while I < Limit and then C (I) in ' ' | ASCII.HT | ASCII.LF | ASCII.CR loop
+            I := I + 1;
+         end loop;
+         if Here ("<?") then
+            exit when not Skip_Past ("?>");
+         elsif Here ("<!--") then
+            exit when not Skip_Past ("-->");
+         elsif Here ("<!") then
+            --  A doctype, with an internal subset or not.
+            declare
+               Depth : Natural := 0;
+            begin
+               while I < Limit loop
+                  if C (I) = '[' then
+                     Depth := Depth + 1;
+                  elsif C (I) = ']' and then Depth > 0 then
+                     Depth := Depth - 1;
+                  elsif C (I) = '>' and then Depth = 0 then
+                     I := I + 1;
+                     exit;
+                  end if;
+                  I := I + 1;
+               end loop;
+            end;
+         elsif Here ("<") then
+            I := I + 1;
+            --  "svg", or a prefixed "x:svg".
+            declare
+               Start : constant Natural := I;
+            begin
+               while I < Limit and then C (I) not in ' ' | ASCII.HT | ASCII.LF | ASCII.CR | '>' | '/' loop
+                  I := I + 1;
+               end loop;
+               declare
+                  Name : String (1 .. I - Start);
+               begin
+                  for K in Name'Range loop
+                     Name (K) := C (Start + K - 1);
+                  end loop;
+                  return Name = "svg"
+                    or else (Name'Length > 4 and then Name (Name'Last - 3 .. Name'Last) = ":svg");
+               end;
+            end;
+         else
+            return False;
+         end if;
+         exit when I >= Limit;
+      end loop;
+      return False;
+   end Opens_SVG;
+
+   --  Whether text opens as XPM: its "/* XPM */" comment, after white space.
+   function Opens_XPM (Data : Byte_Array) return Boolean is
+      I : Natural := 0;
+   begin
+      while I < Natural'Min (Data'Length, 256) and then At_Offset (Data, I) in 9 | 10 | 13 | 32 loop
+         I := I + 1;
+      end loop;
+      return Starts_With (Data (Data'First + Offset (I) .. Data'Last), "/* XPM */");
+   end Opens_XPM;
+
+   function Detect (Data : Byte_Array) return Format is
+   begin
+      if Starts_With (Data, [Character'Val (16#89#), 'P', 'N', 'G', ASCII.CR, ASCII.LF, ASCII.SUB, ASCII.LF]) then
+         return PNG;
+      elsif At_Offset (Data, 0) = 16#FF# and then At_Offset (Data, 1) = 16#D8# and then At_Offset (Data, 2) = 16#FF#
+      then
+         return JPEG;
+      elsif Starts_With (Data, "GIF87a") or else Starts_With (Data, "GIF89a") then
+         return GIF;
+      elsif Starts_With (Data, "BM") and then Data'Length >= 26 then
+         return BMP;
+      elsif At_Offset (Data, 0) = 0 and then At_Offset (Data, 1) = 0
+        and then At_Offset (Data, 2) in 1 | 2 and then At_Offset (Data, 3) = 0
+        and then At_Offset (Data, 4) + 256 * At_Offset (Data, 5) in 1 .. 4096
+      then
+         return ICO;
+      elsif Starts_With (Data, "II*" & ASCII.NUL) or else Starts_With (Data, "MM" & ASCII.NUL & '*') then
+         return TIFF;
+      elsif Starts_With (Data, "RIFF") and then Data'Length >= 12
+        and then Starts_With (Data (Data'First + 8 .. Data'Last), "WEBP")
+      then
+         return WebP;
+      elsif At_Offset (Data, 0) = Character'Pos ('P')
+        and then At_Offset (Data, 1) in Character'Pos ('1') .. Character'Pos ('7')
+        and then At_Offset (Data, 2) in 9 | 10 | 13 | 32
+      then
+         return PNM;
+      elsif At_Offset (Data, 0) = 16#1F# and then At_Offset (Data, 1) = 16#8B# then
+         return SVG;  --  SVGZ
+      elsif Opens_XPM (Data) then
+         return XPM;
+      elsif Opens_SVG (Data) then
+         return SVG;
+      end if;
+      return Unknown;
+   end Detect;
+
+   ---------------------------------------------------------------------------
+   --  SVGZ
+   ---------------------------------------------------------------------------
+
+   function Is_Gzip (Data : Byte_Array) return Boolean is
+     (At_Offset (Data, 0) = 16#1F# and then At_Offset (Data, 1) = 16#8B#);
+
+   --  An SVG's text: Data, or Data inflated when it is gzip-compressed.
+   procedure SVG_Text (Data : Byte_Array; Bounds : Limits; Text : out Byte_Vectors.Vector; Ok : out Boolean) is
+   begin
+      if Is_Gzip (Data) then
+         Imagelib.Inflation.Inflate (Data, Zlib.GZip, Bounds.Max_Input_Bytes, Text, Ok);
+      else
+         Text.Clear;
+         Ok := True;
+      end if;
+   end SVG_Text;
+
+   function To_Array (V : Byte_Vectors.Vector) return Byte_Array is
+      Result : Byte_Array (1 .. Offset (V.Length));
+   begin
+      for I in Result'Range loop
+         Result (I) := V (Natural (I) - 1);
+      end loop;
+      return Result;
+   end To_Array;
+
+   ---------------------------------------------------------------------------
+   --  Extent and decode
+   ---------------------------------------------------------------------------
+
+   function Extent (Data : Byte_Array; Width : out Natural; Height : out Natural) return Boolean is
+   begin
+      Width  := 0;
+      Height := 0;
+      case Detect (Data) is
+         when Unknown => return False;
+         when PNG  => return Imagelib.Codecs.PNG.Extent (Data, Width, Height);
+         when JPEG => return Imagelib.Codecs.JPEG.Extent (Data, Width, Height);
+         when GIF  => return Imagelib.Codecs.GIF.Extent (Data, Width, Height);
+         when BMP  => return Imagelib.Codecs.BMP.Extent (Data, Width, Height);
+         when ICO  => return Imagelib.Codecs.ICO.Extent (Data, Width, Height);
+         when PNM  => return Imagelib.Codecs.PNM.Extent (Data, Width, Height);
+         when XPM  => return Imagelib.Codecs.XPM.Extent (Data, Width, Height);
+         when TIFF => return Imagelib.Codecs.TIFF.Extent (Data, Width, Height);
+         when WebP => return Imagelib.Codecs.WebP.Extent (Data, Width, Height);
+         when SVG  =>
+            if Is_Gzip (Data) then
+               declare
+                  Text : Byte_Vectors.Vector;
+                  Ok   : Boolean;
+               begin
+                  SVG_Text (Data, Default_Limits, Text, Ok);
+                  return Ok and then Imagelib.Codecs.SVG.Extent (To_Array (Text), Width, Height);
+               end;
+            end if;
+            return Imagelib.Codecs.SVG.Extent (Data, Width, Height);
+      end case;
+   end Extent;
+
+   procedure Fit
+     (Width, Height : Positive;
+      Max_Side      : Positive;
+      Fit_Width     : out Positive;
+      Fit_Height    : out Positive)
+   is
+   begin
+      if Width >= Height then
+         Fit_Width  := Max_Side;
+         Fit_Height :=
+           Positive'Max (1, Natural ((Long_Long_Integer (Height) * Long_Long_Integer (Max_Side)
+                                      + Long_Long_Integer (Width) / 2) / Long_Long_Integer (Width)));
+      else
+         Fit_Height := Max_Side;
+         Fit_Width  :=
+           Positive'Max (1, Natural ((Long_Long_Integer (Width) * Long_Long_Integer (Max_Side)
+                                      + Long_Long_Integer (Height) / 2) / Long_Long_Integer (Height)));
+      end if;
+   end Fit;
+
+   procedure Render_SVG
+     (Data     : Byte_Array;
+      Result   : out Image;
+      Status   : out Outcome;
+      Max_Side : Natural;
+      Bounds   : Limits)
+   is
+      W, H : Natural;
+      Fit_W, Fit_H : Positive;
+   begin
+      if not Imagelib.Codecs.SVG.Extent (Data, W, H) then
+         W := Default_SVG_Side;
+         H := Default_SVG_Side;
+      end if;
+      if Max_Side = 0 then
+         Fit_W := Positive'Max (1, W);
+         Fit_H := Positive'Max (1, H);
+      else
+         Fit (Positive'Max (1, W), Positive'Max (1, H), Max_Side, Fit_W, Fit_H);
+      end if;
+      if not Within (Fit_W, Fit_H, Bounds) then
+         Result := (others => <>);
+         Status := Over_Limit;
+         return;
+      end if;
+      Imagelib.Codecs.SVG.Render (Data, Fit_W, Fit_H, Bounds, Result, Status);
+   end Render_SVG;
+
+   procedure Decode
+     (Data     : Byte_Array;
+      Result   : out Image;
+      Status   : out Outcome;
+      Max_Side : Natural := 0;
+      Upscale  : Boolean := False;
+      Bounds   : Limits := Default_Limits)
+   is
+      Kind : constant Format := Detect (Data);
+   begin
+      Result := (others => <>);
+      if Data'Length > Offset (Bounds.Max_Input_Bytes) then
+         Status := Over_Limit;
+         return;
+      end if;
+
+      case Kind is
+         when Unknown =>
+            Status := Unknown_Format;
+            return;
+         when SVG =>
+            if Is_Gzip (Data) then
+               declare
+                  Text : Byte_Vectors.Vector;
+                  Ok   : Boolean;
+               begin
+                  SVG_Text (Data, Bounds, Text, Ok);
+                  if not Ok then
+                     Status := Malformed;
+                     return;
+                  end if;
+                  Render_SVG (To_Array (Text), Result, Status, Max_Side, Bounds);
+               end;
+            else
+               Render_SVG (Data, Result, Status, Max_Side, Bounds);
+            end if;
+            return;
+         when PNG  => Imagelib.Codecs.PNG.Decode (Data, Bounds, Result, Status);
+         when JPEG => Imagelib.Codecs.JPEG.Decode (Data, Bounds, Result, Status);
+         when GIF  => Imagelib.Codecs.GIF.Decode (Data, Bounds, Result, Status);
+         when BMP  => Imagelib.Codecs.BMP.Decode (Data, Bounds, Result, Status);
+         when ICO  => Imagelib.Codecs.ICO.Decode (Data, Bounds, Result, Status);
+         when PNM  => Imagelib.Codecs.PNM.Decode (Data, Bounds, Result, Status);
+         when XPM  => Imagelib.Codecs.XPM.Decode (Data, Bounds, Result, Status);
+         when TIFF => Imagelib.Codecs.TIFF.Decode (Data, Bounds, Result, Status);
+         when WebP => Imagelib.Codecs.WebP.Decode (Data, Bounds, Result, Status);
+      end case;
+
+      if Status /= Decoded then
+         Result := (others => <>);
+         return;
+      end if;
+      --  A raster fitted to Max_Side: down when larger, up only if asked.
+      if Max_Side > 0 and then Result.Width > 0 and then Result.Height > 0
+        and then (Natural'Max (Result.Width, Result.Height) > Max_Side or else Upscale)
+      then
+         declare
+            Fit_W, Fit_H : Positive;
+         begin
+            Fit (Result.Width, Result.Height, Max_Side, Fit_W, Fit_H);
+            if Fit_W /= Result.Width or else Fit_H /= Result.Height then
+               Result := Scale (Result, Fit_W, Fit_H);
+            end if;
+         end;
+      end if;
+   exception
+      --  A codec that raised has met input it did not expect: no image, and
+      --  no exception for the caller.
+      when others =>
+         Result := (others => <>);
+         Status := Malformed;
+   end Decode;
+
+   procedure Decode_File
+     (Path     : String;
+      Result   : out Image;
+      Status   : out Outcome;
+      Max_Side : Natural := 0;
+      Upscale  : Boolean := False;
+      Bounds   : Limits := Default_Limits)
+   is
+      use type Ada.Directories.File_Size;
+      use type Ada.Directories.File_Kind;
+      File : Ada.Streams.Stream_IO.File_Type;
+   begin
+      Result := (others => <>);
+      if not Ada.Directories.Exists (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+      then
+         Status := Unreadable;
+         return;
+      elsif Ada.Directories.Size (Path) > Ada.Directories.File_Size (Bounds.Max_Input_Bytes) then
+         Status := Over_Limit;
+         return;
+      end if;
+      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
+      declare
+         type Buffer_Access is access Byte_Array;
+         Length : constant Offset := Offset (Ada.Streams.Stream_IO.Size (File));
+         Buffer : constant Buffer_Access := new Byte_Array (1 .. Length);
+         Last   : Offset;
+      begin
+         Ada.Streams.Stream_IO.Read (File, Buffer.all, Last);
+         Ada.Streams.Stream_IO.Close (File);
+         if Last /= Length then
+            Status := Unreadable;
+            return;
+         end if;
+         Decode (Buffer.all, Result, Status, Max_Side, Upscale, Bounds);
+      end;
+   exception
+      --  A file that went away, or could not be opened or read.
+      when others =>
+         if Ada.Streams.Stream_IO.Is_Open (File) then
+            Ada.Streams.Stream_IO.Close (File);
+         end if;
+         Result := (others => <>);
+         Status := Unreadable;
+   end Decode_File;
+
+   ---------------------------------------------------------------------------
+   --  Scaling
+   ---------------------------------------------------------------------------
+
+   --  One output sample's sources along one axis: First .. Last, weighted.
+   type Weight_Array is array (Natural range <>) of Float;
+
+   type Span (Count : Natural) is record
+      First   : Natural := 0;
+      Weights : Weight_Array (0 .. Count) := [others => 0.0];
+   end record;
+
+   --  The sources of output sample Index, when Source samples become Target:
+   --  the source area it covers (shrinking) or its two nearest (growing).
+   function Span_Of (Index, Source, Target : Positive) return Span is
+      Ratio : constant Float := Float (Source) / Float (Target);
+   begin
+      if Target <= Source then
+         declare
+            Low   : constant Float := Float (Index - 1) * Ratio;
+            High  : constant Float := Float (Index) * Ratio;
+            First : constant Natural := Natural (Float'Floor (Low));
+            Last  : constant Natural := Natural'Min (Source - 1, Natural (Float'Ceiling (High)) - 1);
+            Result : Span (Last - First);
+         begin
+            Result.First := First;
+            for K in First .. Last loop
+               Result.Weights (K - First) :=
+                 (Float'Min (High, Float (K + 1)) - Float'Max (Low, Float (K))) / Ratio;
+            end loop;
+            return Result;
+         end;
+      else
+         declare
+            Centre : constant Float := (Float (Index) - 0.5) * Ratio - 0.5;
+            Left   : constant Integer := Integer (Float'Floor (Centre));
+            Frac   : constant Float := Centre - Float (Left);
+            Result : Span (1);
+         begin
+            if Left < 0 then
+               Result.First := 0;
+               Result.Weights := [1.0, 0.0];
+            elsif Left >= Source - 1 then
+               Result.First := Source - 1;
+               Result.Weights := [1.0, 0.0];
+            else
+               Result.First := Left;
+               Result.Weights := [1.0 - Frac, Frac];
+            end if;
+            return Result;
+         end;
+      end if;
+   end Span_Of;
+
+   function Scale (Source : Image; Width, Height : Positive) return Image is
+      type Float_Array is array (Natural range <>) of Float;
+      type Float_Access is access Float_Array;
+      SW : constant Natural := Source.Width;
+      SH : constant Natural := Source.Height;
+      Result : Image;
+   begin
+      if SW = 0 or else SH = 0 then
+         return Blank (Width, Height);
+      elsif SW = Width and then SH = Height then
+         return Source;
+      end if;
+      declare
+         --  Premultiplied RGBA, Width x SH after the horizontal pass.
+         Wide : constant Float_Access := new Float_Array (0 .. 4 * Width * SH - 1);
+      begin
+         for X in 1 .. Width loop
+            declare
+               S : constant Span := Span_Of (X, SW, Width);
+            begin
+               for Y in 0 .. SH - 1 loop
+                  declare
+                     Acc : array (0 .. 3) of Float := [others => 0.0];
+                  begin
+                     for K in 0 .. S.Count loop
+                        if S.Weights (K) > 0.0 then
+                           declare
+                              P : constant Natural := 4 * (Y * SW + S.First + K);
+                              A : constant Float := Float (Source.Pixels.Element (P + 3)) / 255.0;
+                              W : constant Float := S.Weights (K);
+                           begin
+                              Acc (0) := Acc (0) + W * Float (Source.Pixels.Element (P)) * A;
+                              Acc (1) := Acc (1) + W * Float (Source.Pixels.Element (P + 1)) * A;
+                              Acc (2) := Acc (2) + W * Float (Source.Pixels.Element (P + 2)) * A;
+                              Acc (3) := Acc (3) + W * A;
+                           end;
+                        end if;
+                     end loop;
+                     for C in 0 .. 3 loop
+                        Wide (4 * (Y * Width + X - 1) + C) := Acc (C);
+                     end loop;
+                  end;
+               end loop;
+            end;
+         end loop;
+
+         Result := Blank (Width, Height);
+         for Y in 1 .. Height loop
+            declare
+               S : constant Span := Span_Of (Y, SH, Height);
+            begin
+               for X in 0 .. Width - 1 loop
+                  declare
+                     Acc : array (0 .. 3) of Float := [others => 0.0];
+                     Q   : constant Natural := 4 * ((Y - 1) * Width + X);
+                  begin
+                     for K in 0 .. S.Count loop
+                        if S.Weights (K) > 0.0 then
+                           for C in 0 .. 3 loop
+                              Acc (C) := Acc (C) + S.Weights (K) * Wide (4 * ((S.First + K) * Width + X) + C);
+                           end loop;
+                        end if;
+                     end loop;
+                     --  Back to straight alpha.
+                     if Acc (3) > 0.000_1 then
+                        for C in 0 .. 2 loop
+                           Result.Pixels.Replace_Element
+                             (Q + C, Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (C) / Acc (3))))));
+                        end loop;
+                     end if;
+                     Result.Pixels.Replace_Element
+                       (Q + 3, Byte (Integer'Max (0, Integer'Min (255, Integer (Acc (3) * 255.0)))));
+                  end;
+               end loop;
+            end;
+         end loop;
+      end;
+      return Result;
+   end Scale;
+
+end Imagelib;

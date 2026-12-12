@@ -1,0 +1,30 @@
+name = "imagelib_tests"
+description = "Test suite for the imagelib crate"
+version = "0.1.0-dev"
+
+authors = ["Bent Bracke"]
+maintainers = ["Bent Bracke <bent@bracke.dk>"]
+maintainers-logins = ["bracke"]
+licenses = "MIT"
+website = ""
+tags = ["tests"]
+
+executables = ["imagelib_tests"]
+
+[[depends-on]]
+gnat_native = "=15.2.1"
+
+[[depends-on]]
+imagelib = "*"
+
+[[depends-on]]
+aunit = "^26.0.0"
+
+[[pins]]
+imagelib = { path = ".." }
+zlib = { path = "../../zlib" }
+jpeglib = { path = "../../jpeglib" }
+giflib = { path = "../../giflib" }
+
+[build-profiles]
+"*" = "development"

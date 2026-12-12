@@ -1,10 +1,18 @@
 --  SVG at icon grade: what freedesktop icon themes draw with -- paths and
 --  the basic shapes, fill and stroke (with joins, caps, miter limits and
---  dashes), linear and radial gradients, transforms, groups, use/defs/symbol,
---  opacity, clip paths and masks, presentation attributes, style attributes
---  and a simple <style> sheet (element, class and id selectors) -- rendered
---  anti-aliased at any size. No text, filters, scripting or animation: an
---  element it cannot draw is left out, the rest is drawn.
+--  dashes), linear and radial gradients (focal points, spread methods, href
+--  inheritance), transforms, viewBox and preserveAspectRatio, nested svg,
+--  groups, use/defs/symbol, switch, opacity, clip paths and luminance masks,
+--  colour-matrix filters, presentation attributes, style attributes and a
+--  <style> sheet (type, class, id, attribute and descendant selectors), and
+--  rasters embedded as data: URIs -- rendered anti-aliased at any size, to
+--  match librsvg. No text, other filters, patterns, markers, scripting or
+--  animation: an element it cannot draw is left out (a filtered one drawn
+--  unfiltered), the rest is drawn.
+--
+--  The work lives in private children: XML (the parser), CSS, Styles (the
+--  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
+--  converter), Images (data: URIs) and Drawing (the tree walk and paint).
 package Imagelib.Codecs.SVG is
 
    --  The size the document declares: its width and height (in px, or units

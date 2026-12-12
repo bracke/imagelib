@@ -7,6 +7,10 @@
 --  class, id, attribute and descendant selectors), and rasters embedded as
 --  data: URIs -- rendered anti-aliased at any size, to match librsvg.
 --
+--  Patterns (patternUnits, patternContentUnits, patternTransform, viewBox,
+--  href inheritance) paint fills and strokes: the tile drawn at device
+--  resolution and repeated through cairo's Catmull-Rom filter.
+--
 --  Filters run as librsvg runs them, on 8-bit premultiplied surfaces in
 --  linearRGB or sRGB: feGaussianBlur, feOffset, feFlood, feComposite (with
 --  arithmetic), feMerge, feBlend (every mode), feColorMatrix,

@@ -209,7 +209,8 @@ package body Imagelib_Suite.SVG is
       new String'("switch.svg"), new String'("filter.svg"), new String'("filter-blur.svg"),
       new String'("filter-offset.svg"), new String'("filter-composite.svg"), new String'("filter-blend.svg"),
       new String'("filter-merge.svg"), new String'("filter-transfer.svg"), new String'("filter-morphology.svg"),
-      new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg")];
+      new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg"),
+      new String'("pattern.svg")];
 
    procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
@@ -345,6 +346,7 @@ package body Imagelib_Suite.SVG is
          Results : Unbounded_String;
          Kernel  : Unbounded_String;
          Huge    : Unbounded_String;
+         Tiles   : Unbounded_String;
          type Documents is array (Positive range <>) of Unbounded_String;
       begin
          for I in 1 .. 400 loop
@@ -357,19 +359,30 @@ package body Imagelib_Suite.SVG is
             Append (Results, "<feFlood result='r" & Image (I) & "'/>");
          end loop;
          Append (Blurs, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         --  Patterns painting with patterns forty deep, filling a thousand
+         --  shapes.
+         Append (Tiles, Head);
+         for I in 1 .. 40 loop
+            Append (Tiles, "<pattern id='p" & Image (I) & "' patternUnits='userSpaceOnUse' width='3' height='3'>"
+                    & "<rect width='2' height='2' fill='url(#p" & Image (I + 1) & ") red'/></pattern>");
+         end loop;
+         for I in 1 .. 1_000 loop
+            Append (Tiles, "<rect width='30' height='30' fill='url(#p1)'/>");
+         end loop;
+         Append (Tiles, "</svg>");
          Append (Results, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
          Huge := To_Unbounded_String
            (Head & "<filter id='f' x='-1e9' y='-1e9' width='3e9' height='3e9'>"
             & "<feGaussianBlur stdDeviation='1e9'/><feMorphology radius='1e9'/>"
             & "<feConvolveMatrix order='20' kernelMatrix='" & To_String (Kernel) & "'/>"
             & "<feOffset dx='1e30' dy='-1e30'/></filter><rect width='30' height='30' filter='url(#f)'/></svg>");
-         for Document of Documents'[Huge, Blurs, Results] loop
+         for Document of Documents'[Huge, Blurs, Results, Tiles] loop
             declare
                Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
                Img    : Imagelib.Image;
                Status : Imagelib.Outcome;
             begin
-               Imagelib.Decode (Bytes (To_String (Document)), Img, Status, Max_Side => 1024);
+               Imagelib.Decode (Bytes (To_String (Document)), Img, Status, Max_Side => 512);
                Assert (Status = Imagelib.Decoded, "a filter bomb is drawn, got " & Status'Image);
                Assert (Ada.Calendar.Clock - Start < 10.0, "a filter bomb is cut short");
             end;

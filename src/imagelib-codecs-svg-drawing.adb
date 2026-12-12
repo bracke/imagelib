@@ -39,6 +39,9 @@ package body Imagelib.Codecs.SVG.Drawing is
    --  How deep uses may nest.
    Max_Use_Depth : constant := 24;
 
+   --  Patterns painting with patterns, at most this deep.
+   Max_Pattern_Depth : constant := 8;
+
    --  How far a curve's flattening may stray, in device pixels (cairo's).
    Tolerance : constant := 0.1;
 
@@ -118,7 +121,7 @@ package body Imagelib.Codecs.SVG.Drawing is
    --  Paint sources
    ---------------------------------------------------------------------------
 
-   type Source_Kind is (Flat, Linear, Radial, Bitmap);
+   type Source_Kind is (Flat, Linear, Radial, Bitmap, Tiled);
 
    type Image_Access is access constant Image;
    type Spread_Kind is (Pad, Reflect, Repeat);
@@ -150,6 +153,13 @@ package body Imagelib.Codecs.SVG.Drawing is
       Opacity    : Real := 1.0;
       --  Bitmap: the picture, device space mapped to its pixels.
       Picture    : Image_Access;
+      --  Tiled: a pattern's tile, premultiplied, Tile_W x Tile_H pixels at
+      --  the top left of a layer Stride pixels wide, device space mapped
+      --  to its pixels.
+      Tile       : Raster.Float_Array_Access;
+      Tile_W     : Positive := 1;
+      Tile_H     : Positive := 1;
+      Stride     : Positive := 1;
    end record;
 
    procedure Flat_Color (Src : in out Paint_Source; C : Styles.Color; Opacity : Real) is
@@ -225,6 +235,56 @@ package body Imagelib.Codecs.SVG.Drawing is
                T  : constant Real := ((P.X - Src.P1.X) * DX + (P.Y - Src.P1.Y) * DY) / (DX * DX + DY * DY);
             begin
                Color_At (Src, T, R, G, B, A);
+            end;
+         when Tiled =>
+            --  Catmull-Rom between the sixteen nearest pixels of the tile
+            --  repeated: cairo's best filter at the scale the tile was
+            --  drawn at.
+            declare
+               U   : constant Real := P.X - 0.5;
+               V   : constant Real := P.Y - 0.5;
+               FU  : constant Real := Real'Floor (U);
+               FV  : constant Real := Real'Floor (V);
+               X0  : constant Integer :=
+                 Integer (FU - Real (Src.Tile_W) * Real'Floor (FU / Real (Src.Tile_W)));
+               Y0  : constant Integer :=
+                 Integer (FV - Real (Src.Tile_H) * Real'Floor (FV / Real (Src.Tile_H)));
+               FX  : constant Float := Float (U - FU);
+               FY  : constant Float := Float (V - FV);
+               Sum : array (0 .. 3) of Float := [others => 0.0];
+
+               --  The Catmull-Rom weight of a pixel at distance D.
+               function Cubic (D : Float) return Float is
+                 (if D < 1.0 then (1.5 * D - 2.5) * D * D + 1.0
+                  elsif D < 2.0 then ((-0.5 * D + 2.5) * D - 4.0) * D + 2.0
+                  else 0.0);
+            begin
+               for DY in -1 .. 2 loop
+                  declare
+                     WY : constant Float := Cubic (abs (Float (DY) - FY));
+                     PY : constant Natural := (Y0 + DY) mod Src.Tile_H;
+                  begin
+                     if WY /= 0.0 then
+                        for DX in -1 .. 2 loop
+                           declare
+                              WT : constant Float := WY * Cubic (abs (Float (DX) - FX));
+                              K  : constant Natural := 4 * (PY * Src.Stride + (X0 + DX) mod Src.Tile_W);
+                           begin
+                              for C in 0 .. 3 loop
+                                 Sum (C) := Sum (C) + WT * Src.Tile (K + C);
+                              end loop;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end loop;
+               for C in 0 .. 3 loop
+                  Sum (C) := Float'Max (0.0, Float'Min (1.0, Sum (C))) * Float (Src.Opacity);
+               end loop;
+               R := Sum (0);
+               G := Sum (1);
+               B := Sum (2);
+               A := Sum (3);
             end;
          when Bitmap =>
             --  Bilinear between the four nearest pixels, premultiplied.
@@ -349,7 +409,9 @@ package body Imagelib.Codecs.SVG.Drawing is
       Visits     : Natural := Max_Visits;
       Segments   : Natural := Max_Segments;
       Use_Depth  : Natural := 0;
+      --  Filters and pattern tiles both spend from this.
       Filter_Work : Natural := Filters.Max_Work;
+      Pattern_Depth : Natural := 0;
       VP_W, VP_H : Real := 100.0;
       Language   : constant String := User_Language;
 
@@ -859,12 +921,214 @@ package body Imagelib.Codecs.SVG.Drawing is
          Ok := True;
       end Gradient;
 
+      procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style);
+
+      function Is_Pattern (N : Node_Id) return Boolean is (Is_SVG (N, "pattern"));
+
+      --  A pattern as librsvg paints one: its tile drawn at the device
+      --  resolution its size comes to, then repeated. The tile is drawn at
+      --  the top left of a canvas-sized layer in Holder.
+      procedure Pattern
+        (Pat     : Node_Id;
+         CTM     : Matrix;
+         Box     : Rectangle;
+         Opacity : Real;
+         Holder  : in out Raster.Buffer;
+         Src     : out Paint_Source;
+         Ok      : out Boolean)
+      is
+         Chain  : array (1 .. 16) of Node_Id := [others => No_Node];
+         Length : Natural := 0;
+
+         function Find (Attribute : String) return Node_Id is
+         begin
+            for I in 1 .. Length loop
+               if Has (Chain (I), Attribute) then
+                  return Chain (I);
+               end if;
+            end loop;
+            return No_Node;
+         end Find;
+
+         function Value (Attribute : String) return String is
+            N : constant Node_Id := Find (Attribute);
+         begin
+            return (if N = No_Node then "" else Get (N, Attribute));
+         end Value;
+
+         Bounding : Boolean;
+
+         --  x, y, width or height: a fraction of the box, or a length.
+         function Coordinate (Attribute : String; Axis : Character) return Real is
+            L   : Styles.Length;
+            Got : Boolean;
+         begin
+            Styles.Parse_Length (Value (Attribute), L, Got);
+            if not Got then
+               return 0.0;
+            elsif Bounding then
+               return (if L.Unit = Styles.Percent then L.Value / 100.0 else Styles.Resolve (L, 1.0));
+            end if;
+            return Styles.Resolve (L, (if Axis = 'x' then VP_W else VP_H));
+         end Coordinate;
+
+         Content : Node_Id := No_Node;
+      begin
+         Src := (others => <>);
+         Ok := False;
+         declare
+            N : Node_Id := Pat;
+         begin
+            while N /= No_Node and then Length < Chain'Last loop
+               exit when (for some I in 1 .. Length => Chain (I) = N);
+               Length := Length + 1;
+               Chain (Length) := N;
+               N := Referenced (N);
+               exit when N /= No_Node and then not Is_Pattern (N);
+            end loop;
+         end;
+         --  The children of the first in the chain that has any.
+         for I in 1 .. Length loop
+            declare
+               C : Node_Id := XML.First_Child (Doc, Chain (I));
+            begin
+               while C /= No_Node loop
+                  if not XML.Is_Foreign (Doc, C) then
+                     Content := Chain (I);
+                     exit;
+                  end if;
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+            end;
+            exit when Content /= No_Node;
+         end loop;
+         if Content = No_Node or else Active (Positive (Pat)) or else Active (Positive (Content)) then
+            return;
+         end if;
+         Bounding := Value ("patternUnits") /= "userSpaceOnUse";
+         if Bounding and then not Has_Area (Box) then
+            return;
+         end if;
+         declare
+            X  : constant Real := Coordinate ("x", 'x');
+            Y  : constant Real := Coordinate ("y", 'y');
+            PW : Real := Coordinate ("width", 'x');
+            PH : Real := Coordinate ("height", 'y');
+            BW : constant Real := (if Bounding then Box.X1 - Box.X0 else 1.0);
+            BH : constant Real := (if Bounding then Box.Y1 - Box.Y0 else 1.0);
+            Coord : Matrix;
+            Content_M : Matrix := Identity;
+            Patt  : constant Matrix :=
+              (if Find ("patternTransform") = No_Node then Identity
+               else Transform_Of (Find ("patternTransform"), "patternTransform"));
+            T     : Matrix;
+            SW, SH : Real;
+            IW, IH : Integer;
+            VB    : View_Box;
+         begin
+            if Bounding then
+               Coord := Translation (Box.X0 + X * BW, Box.Y0 + Y * BH);
+               PW := PW * BW;
+               PH := PH * BH;
+            else
+               Coord := Translation (X, Y);
+            end if;
+            if not (PW > 1.0E-9 and then PH > 1.0E-9) then
+               return;
+            end if;
+            Coord := Patt * Coord;
+            VB := Parse_View_Box (Value ("viewBox"));
+            if VB.Valid then
+               declare
+                  Fit : constant Matrix := Fit_Box (VB, 0.0, 0.0, PW, PH, Parse_Aspect (Value ("preserveAspectRatio")));
+               begin
+                  --  librsvg scales the alignment's translation again.
+                  Content_M := (Fit.A, 0.0, 0.0, Fit.D, Fit.E * Fit.A, Fit.F * Fit.D);
+               end;
+            elsif Value ("patternContentUnits") = "objectBoundingBox" then
+               if not Has_Area (Box) then
+                  return;
+               end if;
+               Content_M := (Box.X1 - Box.X0, 0.0, 0.0, Box.Y1 - Box.Y0, 0.0, 0.0);
+            end if;
+            T := CTM * Patt;
+            SW := Sqrt (T.A * T.A + T.C * T.C);
+            SH := Sqrt (T.B * T.B + T.D * T.D);
+            --  Truncated, as librsvg sizes the tile; held to the canvas.
+            IW := Integer (Real'Max (-1.0, Real'Min (Real (W), Real'Truncation (PW * SW))));
+            IH := Integer (Real'Max (-1.0, Real'Min (Real (H), Real'Truncation (PH * SH))));
+            if IW < 1 or else IH < 1 then
+               return;
+            end if;
+            SW := Real (IW) / PW;
+            SH := Real (IH) / PH;
+            Coord := Coord * Scaling (1.0 / SW, 1.0 / SH);
+            Content_M := Scaling (SW, SH) * Content_M;
+            Invert (CTM * Coord, Src.Inverse, Ok);
+            if not Ok then
+               return;
+            end if;
+            Ok := False;
+            --  Each tile is a layer the size of the canvas: their nesting
+            --  and their number are bounded.
+            if Pattern_Depth >= Max_Pattern_Depth or else Filter_Work < 4 * Pixels then
+               return;
+            end if;
+            Filter_Work := Filter_Work - 4 * Pixels;
+            Raster.Allocate (Holder, 4 * Pixels);
+            declare
+               Saved_Target : constant Raster.Float_Array_Access := Target;
+               Saved_Clip   : constant Raster.Float_Array_Access := Clip;
+               Saved_W      : constant Real := VP_W;
+               Saved_H      : constant Real := VP_H;
+               Style        : constant Styles.Style := Tree_Style (Content);
+               C            : Node_Id := XML.First_Child (Doc, Content);
+
+               procedure Restore is
+               begin
+                  Target := Saved_Target;
+                  Clip := Saved_Clip;
+                  VP_W := Saved_W;
+                  VP_H := Saved_H;
+                  Active.Replace_Element (Positive (Pat), False);
+                  Active.Replace_Element (Positive (Content), False);
+                  Pattern_Depth := Pattern_Depth - 1;
+               end Restore;
+            begin
+               Target := Holder.Data;
+               Clip := null;
+               VP_W := PW;
+               VP_H := PH;
+               Active.Replace_Element (Positive (Pat), True);
+               Active.Replace_Element (Positive (Content), True);
+               Pattern_Depth := Pattern_Depth + 1;
+               while C /= No_Node loop
+                  Draw_Node (C, Content_M, Style);
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+               Restore;
+            exception
+               when others =>
+                  Restore;
+                  raise;
+            end;
+            Src.Kind := Tiled;
+            Src.Tile := Holder.Data;
+            Src.Tile_W := IW;
+            Src.Tile_H := IH;
+            Src.Stride := W;
+            Src.Opacity := Opacity;
+            Ok := Opacity > 0.0;
+         end;
+      end Pattern;
+
       procedure Resolve_Paint
         (P       : Styles.Paint;
          S       : Styles.Style;
          Opacity : Real;
          CTM     : Matrix;
          Box     : Rectangle;
+         Holder  : in out Raster.Buffer;
          Src     : out Paint_Source;
          Ok      : out Boolean)
       is
@@ -880,6 +1144,14 @@ package body Imagelib.Codecs.SVG.Drawing is
                if Is_Gradient (G) then
                   Gradient (G, CTM, Box, Opacity, Src, Ok);
                   return;
+               elsif Is_Pattern (G) then
+                  --  A pattern that cannot be drawn gives way to the
+                  --  fallback colour, as in librsvg.
+                  Pattern (G, CTM, Box, Opacity, Holder, Src, Ok);
+                  if Ok then
+                     return;
+                  end if;
+                  Src := (others => <>);
                end if;
                Kind := P.Fallback;
                Value := P.Fallback_Value;
@@ -995,6 +1267,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       end Stroke_Coverage;
 
       procedure Draw_Shape (N : Node_Id; S : Styles.Style; CTM : Matrix) is
+         Holder : Raster.Buffer;
          P   : Path;
          Box : Raster.Pixel_Box;
          Src : Paint_Source;
@@ -1010,14 +1283,14 @@ package body Imagelib.Codecs.SVG.Drawing is
          end if;
          Object_Box := Geometry.Bounds (P, Identity);
          if S.Fill.Kind /= Styles.No_Paint then
-            Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Object_Box, Src, Ok);
+            Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Object_Box, Holder, Src, Ok);
             if Ok then
                Fill_Coverage (P, CTM, S.Fill_Rule, Box);
                Composite (Box, Src);
             end if;
          end if;
          if S.Stroke.Kind /= Styles.No_Paint then
-            Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Object_Box, Src, Ok);
+            Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Object_Box, Holder, Src, Ok);
             if Ok then
                Stroke_Coverage (P, S, CTM, Box);
                Composite (Box, Src);
@@ -1139,8 +1412,6 @@ package body Imagelib.Codecs.SVG.Drawing is
             Active.Replace_Element (Positive (Clip_Node), False);
             raise;
       end Render_Clip;
-
-      procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style);
 
       --  Coverage of a rectangle (user space, mapped by M), times the current
       --  clip, into Into.
@@ -1285,13 +1556,14 @@ package body Imagelib.Codecs.SVG.Drawing is
       is
          --  FillPaint and StrokePaint: the paint over the whole canvas.
          procedure Paint_Layer (Fill : Boolean; Into : Raster.Float_Array_Access) is
+            Holder : Raster.Buffer;
             Src : Paint_Source;
             Ok  : Boolean;
          begin
             if Fill then
-               Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Box, Src, Ok);
+               Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Box, Holder, Src, Ok);
             else
-               Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Box, Src, Ok);
+               Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Box, Holder, Src, Ok);
             end if;
             if not Ok then
                return;

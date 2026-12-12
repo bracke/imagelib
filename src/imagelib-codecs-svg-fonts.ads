@@ -7,16 +7,18 @@
 --  aliases mapped to fonts usually installed), and the faces to try for a
 --  character the chosen one lacks.
 --
---  A face is read whole and parsed here: its character map (formats 0, 4,
---  6 and 12), metrics, and outlines -- TrueType glyf quadratics, or CFF and
---  CFF2 Type 2 charstrings (subroutines, seac accents, CID-keyed fonts with
---  FDSelect, CFF2 blends at the default instance) as cubic curves. Hints are
---  ignored. Every read is bounded: a hostile font draws less, or nothing.
+--  A face is opened through textrender (Textrender.Fonts), which reads its
+--  character map, metrics and outlines -- TrueType glyf quadratics, or CFF
+--  and CFF2 Type 2 charstrings as cubic curves -- every read bounded, so a
+--  hostile font draws less, or nothing. What is text layout stays here: the
+--  font scan, matching and fallback, and the layout tables shaping reads.
 
 with Ada.Finalization;
 with Ada.Strings.Unbounded;
 
 with Imagelib.Codecs.SVG.Geometry;
+
+private with Textrender.Fonts;
 
 private package Imagelib.Codecs.SVG.Fonts is
 
@@ -152,66 +154,13 @@ private package Imagelib.Codecs.SVG.Fonts is
 
 private
 
-   type Font_Data is array (Natural range <>) of Byte;
-   type Font_Data_Access is access Font_Data;
-
-   --  A CFF INDEX: its count, offset size, where its offsets start and
-   --  where its data starts (one byte before the first item, as offsets
-   --  count from 1).
-   type Index_Info is record
-      Count      : Natural := 0;
-      Off_Size   : Natural := 0;
-      Offsets_At : Natural := 0;
-      Data_At    : Natural := 0;
-   end record;
-
-   Max_Font_Dicts : constant := 256;
-   Max_Regions    : constant := 64;
-
-   type Subrs_Array is array (0 .. Max_Font_Dicts - 1) of Index_Info;
-   type Natural_Array is array (Natural range <>) of Natural;
-
-   --  What a CFF or CFF2 table's outlines need, parsed when the face opens.
-   type CFF_Info is record
-      Present      : Boolean := False;
-      Version_2    : Boolean := False;
-      Char_Strings : Index_Info;
-      Global_Subrs : Index_Info;
-      --  The local subroutines of each font dict (a font that is not
-      --  CID-keyed has one), and each one's default vsindex (CFF2).
-      Local_Subrs  : Subrs_Array;
-      VS_Index     : Natural_Array (0 .. Max_Font_Dicts - 1) := [others => 0];
-      FD_Count     : Natural := 1;
-      FD_Select    : Natural := 0;
-      --  The charset's offset (0, 1, 2 for the predefined ones), for seac.
-      Charset      : Natural := 0;
-      --  CFF2: the regions of each item variation data, what a blend's
-      --  deltas are counted by.
-      Regions      : Natural_Array (0 .. Max_Regions - 1) := [others => 0];
-      Region_Sets  : Natural := 0;
-   end record;
-
    type Face is new Ada.Finalization.Limited_Controlled with record
-      Data         : Font_Data_Access;
-      --  The file offset of Data's first byte: a face read whole starts at
-      --  0, one read for its character map alone at the map.
-      Origin       : Natural := 0;
-      Is_Open      : Boolean := False;
-      Base         : Natural := 0;
-      Upem         : Positive := 1_000;
-      Glyphs       : Natural := 0;
-      H_Metrics    : Natural := 0;
-      Hmtx         : Natural := 0;
-      Loca         : Natural := 0;
-      Long_Loca    : Boolean := False;
-      Glyf         : Natural := 0;
-      Glyf_Length  : Natural := 0;
-      Cmap_Sub     : Natural := 0;
-      Cmap_Format  : Natural := 0;
-      Symbol       : Boolean := False;
-      CFF          : CFF_Info;
-      Gpos         : Natural := 0;
-      Kern         : Natural := 0;
+      Font    : Textrender.Fonts.Font;
+      Is_Open : Boolean := False;
+      Upem    : Positive := 1_000;
+      Glyphs  : Natural := 0;
+      Gpos    : Natural := 0;
+      Kern    : Natural := 0;
    end record;
 
    --  The coverage index of a glyph in an OpenType coverage table, or -1.
@@ -222,7 +171,6 @@ private
 
    --  Whether Count bytes from Offset are in the face's data.
    function Has (F : Face; Offset, Count : Natural) return Boolean is
-     (F.Data /= null and then Offset >= F.Origin and then Offset - F.Origin <= F.Data'Length
-      and then Count <= F.Data'Length - (Offset - F.Origin));
+     (Textrender.Fonts.Has_Bytes (F.Font, Offset, Count));
 
 end Imagelib.Codecs.SVG.Fonts;

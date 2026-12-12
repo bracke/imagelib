@@ -9,33 +9,75 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Unchecked_Deallocation;
 
-with Imagelib.Codecs.SVG.Fonts.CFF;
-
 package body Imagelib.Codecs.SVG.Fonts is
 
    use Ada.Strings.Unbounded;
-
-   procedure Free is new Ada.Unchecked_Deallocation (Font_Data, Font_Data_Access);
+   use type Textrender.Fonts.Load_Result;
+   use type Textrender.Fonts.Outline_Format;
 
    --  The largest font file read.
    Max_File : constant := 256 * 1024 * 1024;
 
    ---------------------------------------------------------------------------
-   --  Bytes
+   --  Bytes of an open face
    ---------------------------------------------------------------------------
 
    function U8 (F : Face; Offset : Natural) return Natural is
-     (if Has (F, Offset, 1) then Natural (F.Data (Offset - F.Origin)) else 0);
+     (if Has (F, Offset, 1) then Textrender.Fonts.Byte_At (F.Font, Offset) else 0);
 
    function U16 (F : Face; Offset : Natural) return Natural is
-     (if Has (F, Offset, 2) then Natural (F.Data (Offset - F.Origin)) * 256 + Natural (F.Data (Offset - F.Origin + 1))
-      else 0);
+     (if Has (F, Offset, 2) then Textrender.Fonts.U16 (F.Font, Offset) else 0);
 
    function I16 (F : Face; Offset : Natural) return Integer is
      (if U16 (F, Offset) >= 32_768 then U16 (F, Offset) - 65_536 else U16 (F, Offset));
 
    function U32 (F : Face; Offset : Natural) return Natural is
      (if U16 (F, Offset) >= 32_768 then 0 else U16 (F, Offset) * 65_536 + U16 (F, Offset + 2));
+
+   function Table (F : Face; Tag : String) return Natural is
+     (if F.Is_Open then Textrender.Fonts.Table_Offset (F.Font, Tag) else 0);
+
+   ---------------------------------------------------------------------------
+   --  Parts of font files, for the scan: a face's names and style, and its
+   --  character map alone, read without reading the whole file
+   ---------------------------------------------------------------------------
+
+   type Font_Data is array (Natural range <>) of Byte;
+   type Font_Data_Access is access Font_Data;
+
+   procedure Free is new Ada.Unchecked_Deallocation (Font_Data, Font_Data_Access);
+
+   --  Bytes of a file from an offset, as the file's own offsets count them.
+   type Part is new Ada.Finalization.Limited_Controlled with record
+      Data        : Font_Data_Access;
+      --  The file offset of Data's first byte.
+      Origin      : Natural := 0;
+      --  The character map subtable chosen, for a part holding the map.
+      Cmap_Sub    : Natural := 0;
+      Cmap_Format : Natural := 0;
+      Symbol      : Boolean := False;
+   end record;
+
+   overriding procedure Finalize (P : in out Part);
+
+   overriding procedure Finalize (P : in out Part) is
+   begin
+      Free (P.Data);
+   end Finalize;
+
+   function Has (P : Part; Offset, Count : Natural) return Boolean is
+     (P.Data /= null and then Offset >= P.Origin and then Offset - P.Origin <= P.Data'Length
+      and then Count <= P.Data'Length - (Offset - P.Origin));
+
+   function U8 (P : Part; Offset : Natural) return Natural is
+     (if Has (P, Offset, 1) then Natural (P.Data (Offset - P.Origin)) else 0);
+
+   function U16 (P : Part; Offset : Natural) return Natural is
+     (if Has (P, Offset, 2) then Natural (P.Data (Offset - P.Origin)) * 256 + Natural (P.Data (Offset - P.Origin + 1))
+      else 0);
+
+   function U32 (P : Part; Offset : Natural) return Natural is
+     (if U16 (P, Offset) >= 32_768 then 0 else U16 (P, Offset) * 65_536 + U16 (P, Offset + 2));
 
    --  Count bytes of a file from an offset, or null.
    function Load (Path : String; From : Natural; Count : Natural) return Font_Data_Access is
@@ -83,8 +125,8 @@ package body Imagelib.Codecs.SVG.Fonts is
    end Load;
 
    --  The offset and length of a table of the face that starts at Base.
-   procedure Find_Table (F : Face; Base : Natural; Tag : String; Offset, Length : out Natural) is
-      Count : constant Natural := Natural'Min (U16 (F, Base + 4), 512);
+   procedure Find_Table (P : Part; Base : Natural; Tag : String; Offset, Length : out Natural) is
+      Count : constant Natural := Natural'Min (U16 (P, Base + 4), 512);
    begin
       Offset := 0;
       Length := 0;
@@ -95,60 +137,49 @@ package body Imagelib.Codecs.SVG.Fonts is
          declare
             R : constant Natural := Base + 12 + 16 * I;
          begin
-            exit when not Has (F, R, 16);
-            if U8 (F, R) = Character'Pos (Tag (Tag'First))
-              and then U8 (F, R + 1) = Character'Pos (Tag (Tag'First + 1))
-              and then U8 (F, R + 2) = Character'Pos (Tag (Tag'First + 2))
-              and then U8 (F, R + 3) = Character'Pos (Tag (Tag'First + 3))
+            exit when not Has (P, R, 16);
+            if U8 (P, R) = Character'Pos (Tag (Tag'First))
+              and then U8 (P, R + 1) = Character'Pos (Tag (Tag'First + 1))
+              and then U8 (P, R + 2) = Character'Pos (Tag (Tag'First + 2))
+              and then U8 (P, R + 3) = Character'Pos (Tag (Tag'First + 3))
             then
-               Offset := U32 (F, R + 8);
-               Length := U32 (F, R + 12);
+               Offset := U32 (P, R + 8);
+               Length := U32 (P, R + 12);
                return;
             end if;
          end;
       end loop;
    end Find_Table;
 
-   function Table (F : Face; Tag : String) return Natural is
-      Offset, Length : Natural;
-   begin
-      Find_Table (F, F.Base, Tag, Offset, Length);
-      return (if Length = 0 then 0 else Offset);
-   end Table;
-
    --  Where the Index'th face of a file starts, or Natural'Last when it has
    --  no such face.
-   function Face_Base (F : Face; Index : Natural) return Natural is
+   function Face_Base (P : Part; Index : Natural) return Natural is
    begin
-      if U8 (F, 0) = Character'Pos ('t') and then U8 (F, 1) = Character'Pos ('t')
-        and then U8 (F, 2) = Character'Pos ('c')
-        and then U8 (F, 3) = Character'Pos ('f')
+      if U8 (P, 0) = Character'Pos ('t') and then U8 (P, 1) = Character'Pos ('t')
+        and then U8 (P, 2) = Character'Pos ('c')
+        and then U8 (P, 3) = Character'Pos ('f')
       then
-         return (if Index < U32 (F, 8) then U32 (F, 12 + 4 * Index) else Natural'Last);
+         return (if Index < U32 (P, 8) then U32 (P, 12 + 4 * Index) else Natural'Last);
       end if;
       return (if Index = 0 then 0 else Natural'Last);
    end Face_Base;
 
-   ---------------------------------------------------------------------------
-   --  Character maps
-   ---------------------------------------------------------------------------
-
    --  Choose the character map's subtable: Unicode full repertoire, then
    --  Unicode BMP, then a symbol map, then Macintosh Roman.
-   procedure Choose_Map (F : in out Face; Cmap : Natural) is
-      Count : constant Natural := Natural'Min (U16 (F, Cmap + 2), 256);
+   procedure Choose_Map (P : in out Part; Cmap : Natural) is
+      Count : constant Natural := Natural'Min (U16 (P, Cmap + 2), 256);
       Best  : Natural := Natural'Last;
    begin
-      F.Cmap_Sub := 0;
-      F.Cmap_Format := 0;
-      F.Symbol := False;
+      P.Cmap_Sub := 0;
+      P.Cmap_Format := 0;
+      P.Symbol := False;
       for I in 0 .. Count - 1 loop
          declare
             R        : constant Natural := Cmap + 4 + 8 * I;
-            Platform : constant Natural := U16 (F, R);
-            Encoding : constant Natural := U16 (F, R + 2);
-            Sub      : constant Natural := Cmap + U32 (F, R + 4);
-            Format   : constant Natural := U16 (F, Sub);
+            Platform : constant Natural := U16 (P, R);
+            Encoding : constant Natural := U16 (P, R + 2);
+            Sub      : constant Natural := Cmap + U32 (P, R + 4);
+            Format   : constant Natural := U16 (P, Sub);
             Unicode  : constant Boolean := Platform = 0 or else (Platform = 3 and then Encoding in 1 | 10);
             Score    : Natural := Natural'Last;
          begin
@@ -163,26 +194,26 @@ package body Imagelib.Codecs.SVG.Fonts is
             end if;
             if Score < Best then
                Best := Score;
-               F.Cmap_Sub := Sub;
-               F.Cmap_Format := Format;
-               F.Symbol := Score = 3;
+               P.Cmap_Sub := Sub;
+               P.Cmap_Format := Format;
+               P.Symbol := Score = 3;
             end if;
          end;
       end loop;
    end Choose_Map;
 
-   function Map_Lookup (F : Face; Code : Natural) return Natural is
-      Sub : constant Natural := F.Cmap_Sub;
+   function Map_Lookup (P : Part; Code : Natural) return Natural is
+      Sub : constant Natural := P.Cmap_Sub;
    begin
-      case F.Cmap_Format is
+      case P.Cmap_Format is
          when 0 =>
-            return (if Code < 256 then U8 (F, Sub + 6 + Code) else 0);
+            return (if Code < 256 then U8 (P, Sub + 6 + Code) else 0);
          when 4 =>
             if Code > 65_535 then
                return 0;
             end if;
             declare
-               Seg_X2 : constant Natural := U16 (F, Sub + 6);
+               Seg_X2 : constant Natural := U16 (P, Sub + 6);
                Ends   : constant Natural := Sub + 14;
                Starts : constant Natural := Ends + Seg_X2 + 2;
                Deltas : constant Natural := Starts + Seg_X2;
@@ -194,40 +225,40 @@ package body Imagelib.Codecs.SVG.Fonts is
                   declare
                      Mid : constant Integer := (Low + High) / 2;
                   begin
-                     if U16 (F, Ends + 2 * Mid) < Code then
+                     if U16 (P, Ends + 2 * Mid) < Code then
                         Low := Mid + 1;
                      else
                         High := Mid;
                      end if;
                   end;
                end loop;
-               if Low > High or else U16 (F, Ends + 2 * Low) < Code or else U16 (F, Starts + 2 * Low) > Code then
+               if Low > High or else U16 (P, Ends + 2 * Low) < Code or else U16 (P, Starts + 2 * Low) > Code then
                   return 0;
                end if;
                declare
-                  Start  : constant Natural := U16 (F, Starts + 2 * Low);
-                  Delta_V : constant Natural := U16 (F, Deltas + 2 * Low);
-                  Range_Offset : constant Natural := U16 (F, Ranges + 2 * Low);
+                  Start  : constant Natural := U16 (P, Starts + 2 * Low);
+                  Delta_V : constant Natural := U16 (P, Deltas + 2 * Low);
+                  Range_Offset : constant Natural := U16 (P, Ranges + 2 * Low);
                   G : Natural;
                begin
                   if Range_Offset = 0 then
                      return (Code + Delta_V) mod 65_536;
                   end if;
-                  G := U16 (F, Ranges + 2 * Low + Range_Offset + 2 * (Code - Start));
+                  G := U16 (P, Ranges + 2 * Low + Range_Offset + 2 * (Code - Start));
                   return (if G = 0 then 0 else (G + Delta_V) mod 65_536);
                end;
             end;
          when 6 =>
             declare
-               First : constant Natural := U16 (F, Sub + 6);
-               Count : constant Natural := U16 (F, Sub + 8);
+               First : constant Natural := U16 (P, Sub + 6);
+               Count : constant Natural := U16 (P, Sub + 8);
             begin
-               return (if Code >= First and then Code - First < Count then U16 (F, Sub + 10 + 2 * (Code - First))
+               return (if Code >= First and then Code - First < Count then U16 (P, Sub + 10 + 2 * (Code - First))
                        else 0);
             end;
          when 12 =>
             declare
-               Groups : constant Natural := Natural'Min (U32 (F, Sub + 12), 1_000_000);
+               Groups : constant Natural := Natural'Min (U32 (P, Sub + 12), 1_000_000);
                Low    : Integer := 0;
                High   : Integer := Groups - 1;
             begin
@@ -235,15 +266,15 @@ package body Imagelib.Codecs.SVG.Fonts is
                   declare
                      Mid   : constant Integer := (Low + High) / 2;
                      R     : constant Natural := Sub + 16 + 12 * Mid;
-                     Start : constant Natural := U32 (F, R);
-                     Stop  : constant Natural := U32 (F, R + 4);
+                     Start : constant Natural := U32 (P, R);
+                     Stop  : constant Natural := U32 (P, R + 4);
                   begin
                      if Code < Start then
                         High := Mid - 1;
                      elsif Code > Stop then
                         Low := Mid + 1;
                      else
-                        return U32 (F, R + 8) + (Code - Start);
+                        return U32 (P, R + 8) + (Code - Start);
                      end if;
                   end;
                end loop;
@@ -254,71 +285,43 @@ package body Imagelib.Codecs.SVG.Fonts is
       end case;
    end Map_Lookup;
 
-   function Glyph_Of (F : Face; Code : Natural) return Natural is
-      G : Natural;
+   --  Whether a part holding a character map maps a character.
+   function Maps (P : Part; Code : Natural) return Boolean is
    begin
-      if not F.Is_Open or else Code > 16#10_FFFF# then
-         return 0;
-      end if;
-      G := Map_Lookup (F, Code);
-      if G = 0 and then F.Symbol and then Code < 256 then
-         G := Map_Lookup (F, Code + 16#F000#);
-      end if;
-      return (if G < F.Glyphs then G else 0);
+      return Code <= 16#10_FFFF#
+        and then (Map_Lookup (P, Code) > 0
+                  or else (P.Symbol and then Code < 256 and then Map_Lookup (P, Code + 16#F000#) > 0));
    exception
       when others =>
-         return 0;
-   end Glyph_Of;
+         return False;
+   end Maps;
 
    ---------------------------------------------------------------------------
    --  Faces
    ---------------------------------------------------------------------------
 
    procedure Open (F : in out Face; Ref : Face_Ref; Ok : out Boolean) is
-      Offset, Length : Natural;
+      use Textrender.Fonts;
+      use type Ada.Directories.File_Size;
+      Path : constant String := To_String (Ref.Path);
    begin
       Ok := False;
       Finalize (F);
-      F.Data := Load (To_String (Ref.Path), 0, Max_File);
-      F.Origin := 0;
-      if F.Data = null then
+      if Path = "" or else not Ada.Directories.Exists (Path) or else Ada.Directories.Size (Path) > Max_File
+        or else Load (F.Font, Path, Ref.Index) /= Loaded
+      then
+         Reset (F.Font);
          return;
       end if;
-      F.Base := Face_Base (F, Ref.Index);
-      if F.Base = Natural'Last then
+      --  Outlines to draw, and a size of em they can be drawn at.
+      if Outlines (F.Font) = No_Outlines or else Units_Per_Em (F.Font) not in 16 .. 16_384 then
+         Reset (F.Font);
          return;
       end if;
-      declare
-         Head : constant Natural := Table (F, "head");
-         Maxp : constant Natural := Table (F, "maxp");
-         Hhea : constant Natural := Table (F, "hhea");
-         Cmap : constant Natural := Table (F, "cmap");
-         Units : constant Natural := U16 (F, Head + 18);
-      begin
-         if Head = 0 or else Maxp = 0 or else Hhea = 0 or else Cmap = 0 or else Units not in 16 .. 16_384 then
-            return;
-         end if;
-         F.Upem := Units;
-         F.Glyphs := U16 (F, Maxp + 4);
-         F.H_Metrics := U16 (F, Hhea + 34);
-         F.Hmtx := Table (F, "hmtx");
-         F.Long_Loca := I16 (F, Head + 50) = 1;
-         Choose_Map (F, Cmap);
-      end;
-      F.Loca := Table (F, "loca");
-      Find_Table (F, F.Base, "glyf", Offset, Length);
-      if F.Loca > 0 and then Length > 0 then
-         F.Glyf := Offset;
-         F.Glyf_Length := Length;
-      end if;
-      if F.Glyf = 0 then
-         CFF.Parse (F);
-      end if;
-      if F.Glyf = 0 and then not F.CFF.Present then
-         return;
-      end if;
-      F.Gpos := Table (F, "GPOS");
-      F.Kern := Table (F, "kern");
+      F.Upem := Units_Per_Em (F.Font);
+      F.Glyphs := Num_Glyphs (F.Font);
+      F.Gpos := Table_Offset (F.Font, "GPOS");
+      F.Kern := Table_Offset (F.Font, "kern");
       F.Is_Open := True;
       Ok := True;
    exception
@@ -331,37 +334,20 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    function Glyph_Count (F : Face) return Natural is (F.Glyphs);
 
-   function Advance (F : Face; Glyph : Natural) return Natural is
+   function Glyph_Of (F : Face; Code : Natural) return Natural is
+      G : Natural;
    begin
-      if not F.Is_Open or else F.H_Metrics = 0 or else F.Hmtx = 0 or else Glyph >= F.Glyphs then
+      if not F.Is_Open or else Code > 16#10_FFFF# then
          return 0;
       end if;
-      return U16 (F, F.Hmtx + 4 * Natural'Min (Glyph, F.H_Metrics - 1));
-   end Advance;
+      return (if Textrender.Fonts.Glyph_Index_Of (F.Font, Code, G) and then G < F.Glyphs then G else 0);
+   exception
+      when others =>
+         return 0;
+   end Glyph_Of;
 
-   --  Where a glyph's glyf data lies.
-   function Glyph_Data_Range (F : Face; Glyph : Natural; First, Last : out Natural) return Boolean is
-      Start, Stop : Natural;
-   begin
-      First := 0;
-      Last := 0;
-      if Glyph >= F.Glyphs or else F.Glyf = 0 then
-         return False;
-      end if;
-      if F.Long_Loca then
-         Start := U32 (F, F.Loca + 4 * Glyph);
-         Stop := U32 (F, F.Loca + 4 * Glyph + 4);
-      else
-         Start := 2 * U16 (F, F.Loca + 2 * Glyph);
-         Stop := 2 * U16 (F, F.Loca + 2 * Glyph + 2);
-      end if;
-      if Start > Stop or else Stop > F.Glyf_Length then
-         return False;
-      end if;
-      First := F.Glyf + Start;
-      Last := F.Glyf + Stop;
-      return True;
-   end Glyph_Data_Range;
+   function Advance (F : Face; Glyph : Natural) return Natural is
+     (if F.Is_Open then Textrender.Fonts.Advance_Width (F.Font, Glyph) else 0);
 
    ---------------------------------------------------------------------------
    --  The catalogue of installed faces
@@ -508,8 +494,8 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    end Catalogue;
 
-   --  Part of a file, as a face whose bytes start at the part's offset.
-   procedure Read_Part (Into : in out Face; Path : String; From, Count : Natural) is
+   --  Part of a file, its bytes starting at the part's offset.
+   procedure Read_Part (Into : in out Part; Path : String; From, Count : Natural) is
    begin
       Free (Into.Data);
       Into.Data := Load (Path, From, Count);
@@ -520,7 +506,7 @@ package body Imagelib.Codecs.SVG.Fonts is
    --  outlines: its names, weight, width and slant.
    procedure Read_Faces (Path : String; Faces : in out Info_Vectors.Vector) is
       type Tags is array (Positive range <>) of String (1 .. 4);
-      Header : Face;
+      Header : Part;
       Faces_In : Natural := 1;
    begin
       Read_Part (Header, Path, 0, 16);
@@ -533,8 +519,8 @@ package body Imagelib.Codecs.SVG.Fonts is
       for Index in 0 .. Faces_In - 1 loop
          declare
             Base    : constant Natural := Face_Base (Header, Index);
-            Dir     : Face;
-            Part    : Face;
+            Dir     : Fonts.Part;
+            Names   : Fonts.Part;
             Info    : Face_Info;
             Name_At, Name_Length, OS2_At, OS2_Length, Head_At, Unused : Natural;
             Outlines : Boolean := False;
@@ -555,32 +541,32 @@ package body Imagelib.Codecs.SVG.Fonts is
             end loop;
             if Outlines and then Name_Length > 0 then
                --  The family names (1) and typographic family names (16).
-               Read_Part (Part, Path, Name_At, Natural'Min (Name_Length, 262_144));
+               Read_Part (Names, Path, Name_At, Natural'Min (Name_Length, 262_144));
                declare
-                  Count : constant Natural := U16 (Part, Name_At + 2);
-                  Store : constant Natural := Name_At + U16 (Part, Name_At + 4);
+                  Count : constant Natural := U16 (Names, Name_At + 2);
+                  Store : constant Natural := Name_At + U16 (Names, Name_At + 4);
                begin
                   Append (Info.Names, "|");
                   for I in 0 .. Natural'Min (Count, 4_096) - 1 loop
                      declare
                         R        : constant Natural := Name_At + 6 + 12 * I;
-                        Platform : constant Natural := U16 (Part, R);
-                        Encoding : constant Natural := U16 (Part, R + 2);
-                        Id       : constant Natural := U16 (Part, R + 6);
-                        Length   : constant Natural := U16 (Part, R + 8);
-                        At_Text  : constant Natural := Store + U16 (Part, R + 10);
+                        Platform : constant Natural := U16 (Names, R);
+                        Encoding : constant Natural := U16 (Names, R + 2);
+                        Id       : constant Natural := U16 (Names, R + 6);
+                        Length   : constant Natural := U16 (Names, R + 8);
+                        At_Text  : constant Natural := Store + U16 (Names, R + 10);
                         Wide     : constant Boolean :=
                           Platform = 0 or else (Platform = 3 and then Encoding in 0 | 1 | 10);
                         Name     : Unbounded_String;
                      begin
-                        exit when not Has (Part, R, 12);
+                        exit when not Has (Names, R, 12);
                         if Id in 1 | 16 and then (Wide or else (Platform = 1 and then Encoding = 0))
-                          and then Has (Part, At_Text, Length)
+                          and then Has (Names, At_Text, Length)
                         then
                            if Wide then
                               for K in 0 .. Length / 2 - 1 loop
                                  declare
-                                    C : constant Natural := U16 (Part, At_Text + 2 * K);
+                                    C : constant Natural := U16 (Names, At_Text + 2 * K);
                                  begin
                                     Append (Name, (if C < 128 then Character'Val (C) else '?'));
                                  end;
@@ -588,7 +574,7 @@ package body Imagelib.Codecs.SVG.Fonts is
                            else
                               for K in 0 .. Length - 1 loop
                                  declare
-                                    C : constant Natural := U8 (Part, At_Text + K);
+                                    C : constant Natural := U8 (Names, At_Text + K);
                                  begin
                                     Append (Name, (if C < 128 then Character'Val (C) else '?'));
                                  end;
@@ -608,12 +594,12 @@ package body Imagelib.Codecs.SVG.Fonts is
                   end loop;
                end;
                if OS2_Length >= 64 then
-                  Read_Part (Part, Path, OS2_At, 64);
+                  Read_Part (Names, Path, OS2_At, 64);
                   declare
-                     Selection : constant Natural := U16 (Part, OS2_At + 62);
+                     Selection : constant Natural := U16 (Names, OS2_At + 62);
                   begin
-                     Info.Weight := Natural'Max (1, Natural'Min (1_000, U16 (Part, OS2_At + 4)));
-                     Info.Width := Natural'Max (1, Natural'Min (9, U16 (Part, OS2_At + 6)));
+                     Info.Weight := Natural'Max (1, Natural'Min (1_000, U16 (Names, OS2_At + 4)));
+                     Info.Width := Natural'Max (1, Natural'Min (9, U16 (Names, OS2_At + 6)));
                      if Selection mod 2 = 1 then
                         Info.Style := Slant_Italic;
                      elsif (Selection / 512) mod 2 = 1 then
@@ -621,9 +607,9 @@ package body Imagelib.Codecs.SVG.Fonts is
                      end if;
                   end;
                elsif Head_At > 0 then
-                  Read_Part (Part, Path, Head_At, 54);
+                  Read_Part (Names, Path, Head_At, 54);
                   declare
-                     Mac_Style : constant Natural := U16 (Part, Head_At + 44);
+                     Mac_Style : constant Natural := U16 (Names, Head_At + 44);
                   begin
                      if Mac_Style mod 2 = 1 then
                         Info.Weight := 700;
@@ -892,9 +878,9 @@ package body Imagelib.Codecs.SVG.Fonts is
    --  alone.
    function Covers (Ref : Face_Ref; Code : Natural) return Boolean is
       Path   : constant String := To_String (Ref.Path);
-      Header : Face;
-      Dir    : Face;
-      Map    : Face;
+      Header : Part;
+      Dir    : Part;
+      Map    : Part;
       Base   : Natural;
       Cmap, Length : Natural;
    begin
@@ -914,9 +900,7 @@ package body Imagelib.Codecs.SVG.Fonts is
       end if;
       Read_Part (Map, Path, Cmap, Natural'Min (Length, 16 * 1024 * 1024));
       Choose_Map (Map, Cmap);
-      Map.Glyphs := Natural'Last;
-      Map.Is_Open := True;
-      return Glyph_Of (Map, Code) > 0;
+      return Maps (Map, Code);
    exception
       when others =>
          return False;
@@ -1435,257 +1419,43 @@ package body Imagelib.Codecs.SVG.Fonts is
    ---------------------------------------------------------------------------
 
    procedure Outline (F : Face; Glyph : Natural; M : Matrix; P : in out Path; Budget : in out Natural) is
+      use Textrender.Fonts;
 
-      procedure Glyph_Outline (G : Natural; T : Matrix; Depth : Natural) is
-         First, Last : Natural;
+      --  Where the outline is, for a quadratic's cubic.
+      Current : Point;
+
+      procedure Each (Segment : Outline_Segment) is
+         To : constant Point := (Segment.To.X, Segment.To.Y);
       begin
-         if Depth > 8 or else not Glyph_Data_Range (F, G, First, Last) or else Last <= First
-           or else not Has (F, First, 10)
-         then
-            return;
-         end if;
-         declare
-            Contours : constant Integer := I16 (F, First);
-         begin
-            if Contours >= 0 then
+         case Segment.Kind is
+            when Move_To =>
+               Move_To (P, To);
+               Current := To;
+            when Line_To =>
+               Line_To (P, To);
+               Current := To;
+            when Quadratic_To =>
+               --  The cubic drawing the same curve.
                declare
-                  Ends_At : constant Natural := First + 10;
-                  Count   : constant Natural := (if Contours = 0 then 0 else U16 (F, Ends_At + 2 * (Contours - 1)) + 1);
-                  Code    : constant Natural := Ends_At + 2 * Contours;
-                  Flags_At : Natural;
-                  type Point_Data is record
-                     X, Y : Integer := 0;
-                     On   : Boolean := True;
-                  end record;
-                  type Point_Array is array (Natural range <>) of Point_Data;
+                  Ctrl : constant Point := (Segment.Control_1.X, Segment.Control_1.Y);
                begin
-                  if Count = 0 or else Count > Budget or else Count > 65_535 then
-                     return;
-                  end if;
-                  Budget := Budget - Count;
-                  Flags_At := Code + 2 + U16 (F, Code);
-                  declare
-                     Points : Point_Array (0 .. Count - 1);
-                     Flags  : array (0 .. Count - 1) of Natural := [others => 0];
-                     Pos    : Natural := Flags_At;
-                     I      : Natural := 0;
-                     V      : Integer := 0;
-                  begin
-                     while I < Count loop
-                        declare
-                           Flag   : constant Natural := U8 (F, Pos);
-                           Repeat : Natural := 0;
-                        begin
-                           Pos := Pos + 1;
-                           if (Flag / 8) mod 2 = 1 then
-                              Repeat := U8 (F, Pos);
-                              Pos := Pos + 1;
-                           end if;
-                           for K in 0 .. Repeat loop
-                              exit when I >= Count;
-                              Flags (I) := Flag;
-                              I := I + 1;
-                           end loop;
-                        end;
-                     end loop;
-                     for K in 0 .. Count - 1 loop
-                        declare
-                           Flag : constant Natural := Flags (K);
-                        begin
-                           if (Flag / 2) mod 2 = 1 then
-                              V := V + (if (Flag / 16) mod 2 = 1 then U8 (F, Pos)
-                                        else -U8 (F, Pos));
-                              Pos := Pos + 1;
-                           elsif (Flag / 16) mod 2 = 0 then
-                              V := V + I16 (F, Pos);
-                              Pos := Pos + 2;
-                           end if;
-                           Points (K).X := V;
-                           Points (K).On := Flag mod 2 = 1;
-                        end;
-                     end loop;
-                     V := 0;
-                     for K in 0 .. Count - 1 loop
-                        declare
-                           Flag : constant Natural := Flags (K);
-                        begin
-                           if (Flag / 4) mod 2 = 1 then
-                              V := V + (if (Flag / 32) mod 2 = 1 then U8 (F, Pos)
-                                        else -U8 (F, Pos));
-                              Pos := Pos + 1;
-                           elsif (Flag / 32) mod 2 = 0 then
-                              V := V + I16 (F, Pos);
-                              Pos := Pos + 2;
-                           end if;
-                           Points (K).Y := V;
-                        end;
-                     end loop;
-                     --  Each contour: quadratic splines, a point midway
-                     --  between two off-curve points implied.
-                     declare
-                        Start : Natural := 0;
-                     begin
-                        for C in 0 .. Contours - 1 loop
-                           declare
-                              Stop : constant Natural := Natural'Min (Count - 1, U16 (F, Ends_At + 2 * C));
-                              N    : constant Integer := Stop - Start + 1;
-
-                              function At_Index (K : Natural) return Point is
-                                (Apply (T, (Real (Points (Start + K mod N).X), Real (Points (Start + K mod N).Y))));
-                              function Is_On (K : Natural) return Boolean is (Points (Start + K mod N).On);
-
-                              First_On : Integer := -1;
-                              Begin_P  : Point;
-                              Current  : Point;
-                              Control  : Point;
-                              Pending  : Boolean := False;
-
-                              procedure Quad (Ctrl, To : Point) is
-                              begin
-                                 Curve_To (P, (Current.X + 2.0 / 3.0 * (Ctrl.X - Current.X),
-                                               Current.Y + 2.0 / 3.0 * (Ctrl.Y - Current.Y)),
-                                           (To.X + 2.0 / 3.0 * (Ctrl.X - To.X), To.Y + 2.0 / 3.0 * (Ctrl.Y - To.Y)),
-                                           To);
-                                 Current := To;
-                              end Quad;
-                           begin
-                              if N >= 1 and then Stop >= Start then
-                                 for K in 0 .. N - 1 loop
-                                    if Is_On (K) then
-                                       First_On := K;
-                                       exit;
-                                    end if;
-                                 end loop;
-                                 if First_On < 0 then
-                                    --  All off-curve: start midway between
-                                    --  the first two.
-                                    Begin_P := ((At_Index (0).X + At_Index (1).X) / 2.0,
-                                                (At_Index (0).Y + At_Index (1).Y) / 2.0);
-                                    First_On := 0;
-                                    Move_To (P, Begin_P);
-                                    Current := Begin_P;
-                                    Control := At_Index (1);
-                                    Pending := True;
-                                    for K in 2 .. N + 1 loop
-                                       declare
-                                          Q : constant Point := At_Index (K);
-                                       begin
-                                          Quad (Control, ((Control.X + Q.X) / 2.0, (Control.Y + Q.Y) / 2.0));
-                                          Control := Q;
-                                       end;
-                                    end loop;
-                                    Pending := False;
-                                 else
-                                    Begin_P := At_Index (First_On);
-                                    Move_To (P, Begin_P);
-                                    Current := Begin_P;
-                                    for J in 1 .. N loop
-                                       declare
-                                          K : constant Natural := First_On + J;
-                                          Q : constant Point := At_Index (K);
-                                       begin
-                                          if Is_On (K) then
-                                             if Pending then
-                                                Quad (Control, Q);
-                                                Pending := False;
-                                             elsif J < N then
-                                                Line_To (P, Q);
-                                                Current := Q;
-                                             end if;
-                                          elsif Pending then
-                                             Quad (Control, ((Control.X + Q.X) / 2.0, (Control.Y + Q.Y) / 2.0));
-                                             Control := Q;
-                                          else
-                                             Control := Q;
-                                             Pending := True;
-                                          end if;
-                                       end;
-                                    end loop;
-                                    if Pending then
-                                       Quad (Control, Begin_P);
-                                    end if;
-                                 end if;
-                                 Close_Path (P);
-                              end if;
-                              Start := Stop + 1;
-                           end;
-                           exit when Start >= Count;
-                        end loop;
-                     end;
-                  end;
+                  Curve_To (P, (Current.X + 2.0 / 3.0 * (Ctrl.X - Current.X),
+                                Current.Y + 2.0 / 3.0 * (Ctrl.Y - Current.Y)),
+                            (To.X + 2.0 / 3.0 * (Ctrl.X - To.X), To.Y + 2.0 / 3.0 * (Ctrl.Y - To.Y)),
+                            To);
                end;
-            else
-               --  A composite: its components, each placed and transformed.
-               declare
-                  Pos  : Natural := First + 10;
-                  More : Boolean := True;
-                  Components : Natural := 0;
-               begin
-                  while More and then Components < 64 loop
-                     Components := Components + 1;
-                     declare
-                        Flags : constant Natural := U16 (F, Pos);
-                        Index : constant Natural := U16 (F, Pos + 2);
-                        DX, DY : Integer := 0;
-                        A, B, C, D : Real := 1.0;
-                        Is_XY : constant Boolean := (Flags / 2) mod 2 = 1;
-
-                        function F2Dot14 (At_Offset : Natural) return Real is (Real (I16 (F, At_Offset)) / 16_384.0);
-                     begin
-                        B := 0.0;
-                        C := 0.0;
-                        Pos := Pos + 4;
-                        if Flags mod 2 = 1 then
-                           DX := I16 (F, Pos);
-                           DY := I16 (F, Pos + 2);
-                           Pos := Pos + 4;
-                        else
-                           DX := U8 (F, Pos);
-                           DY := U8 (F, Pos + 1);
-                           if DX >= 128 then
-                              DX := DX - 256;
-                           end if;
-                           if DY >= 128 then
-                              DY := DY - 256;
-                           end if;
-                           Pos := Pos + 2;
-                        end if;
-                        if not Is_XY then
-                           --  Points matched rather than offsets: not placed.
-                           DX := 0;
-                           DY := 0;
-                        end if;
-                        if (Flags / 8) mod 2 = 1 then
-                           A := F2Dot14 (Pos);
-                           D := A;
-                           Pos := Pos + 2;
-                        elsif (Flags / 64) mod 2 = 1 then
-                           A := F2Dot14 (Pos);
-                           D := F2Dot14 (Pos + 2);
-                           Pos := Pos + 4;
-                        elsif (Flags / 128) mod 2 = 1 then
-                           A := F2Dot14 (Pos);
-                           B := F2Dot14 (Pos + 2);
-                           C := F2Dot14 (Pos + 4);
-                           D := F2Dot14 (Pos + 6);
-                           Pos := Pos + 8;
-                        end if;
-                        Glyph_Outline (Index, T * (A, B, C, D, Real (DX), Real (DY)), Depth + 1);
-                        More := (Flags / 32) mod 2 = 1;
-                     end;
-                  end loop;
-               end;
-            end if;
-         end;
-      end Glyph_Outline;
-
+               Current := To;
+            when Cubic_To =>
+               Curve_To (P, (Segment.Control_1.X, Segment.Control_1.Y), (Segment.Control_2.X, Segment.Control_2.Y),
+                         To);
+               Current := To;
+            when Close_Path =>
+               Close_Path (P);
+         end case;
+      end Each;
    begin
-      if not F.Is_Open then
-         return;
-      elsif F.CFF.Present then
-         CFF.Outline (F, Glyph, M, P, Budget);
-      elsif F.Glyf > 0 then
-         Glyph_Outline (Glyph, M, 0);
+      if F.Is_Open then
+         Glyph_Outline (F.Font, Glyph, Budget, Each'Access, (M.A, M.B, M.C, M.D, M.E, M.F));
       end if;
    exception
       when others =>
@@ -1694,13 +1464,8 @@ package body Imagelib.Codecs.SVG.Fonts is
 
    overriding procedure Finalize (F : in out Face) is
    begin
-      Free (F.Data);
+      Textrender.Fonts.Reset (F.Font);
       F.Is_Open := False;
-      F.Glyf := 0;
-      F.Glyf_Length := 0;
-      F.Loca := 0;
-      F.CFF.Present := False;
-      F.Origin := 0;
    end Finalize;
 
 end Imagelib.Codecs.SVG.Fonts;

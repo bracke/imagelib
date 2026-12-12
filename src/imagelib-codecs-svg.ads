@@ -33,7 +33,8 @@
 --  font-weight, font-style, letter-spacing, word-spacing (which librsvg
 --  ignores), xml:space, direction and unicode-bidi, and fill and stroke on
 --  the glyph outlines through the same paths as shapes. Fonts come from
---  Fonts (TrueType glyf, CFF and CFF2 outlines, CID-keyed fonts included);
+--  Fonts (TrueType glyf, CFF and CFF2 outlines, CID-keyed fonts included,
+--  read by textrender);
 --  a character the chosen face lacks is drawn in the first installed face
 --  that has it, in fontconfig's order; text with no font installed is left
 --  out. Each run of character data is shaped as Pango shapes a span for
@@ -50,8 +51,8 @@
 --  The work lives in private children: XML (the parser), CSS, Styles (the
 --  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
 --  converter), Images (data: URIs), Surfaces and Filters (filter effects),
---  Fonts (font discovery, glyph outlines; Fonts.CFF for Type 2
---  charstrings, Fonts.Shaping), Bidi, Unicode (generated character tables)
+--  Fonts (font discovery and fallback, faces and glyph outlines through
+--  textrender; Fonts.Shaping), Bidi, Unicode (generated character tables)
 --  and Drawing (the tree walk and paint).
 package Imagelib.Codecs.SVG is
 

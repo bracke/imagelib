@@ -25,6 +25,7 @@ imagelib = { path = ".." }
 zlib = { path = "../../zlib" }
 jpeglib = { path = "../../jpeglib" }
 giflib = { path = "../../giflib" }
+textrender = { path = "../../textrender" }
 
 [build-profiles]
 "*" = "development"

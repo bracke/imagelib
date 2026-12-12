@@ -22,6 +22,9 @@ jpeglib = "*"
 [[depends-on]]
 giflib = "*"
 
+[[depends-on]]
+textrender = "^1.1.0"
+
 
 [[actions]]
 type = "test"

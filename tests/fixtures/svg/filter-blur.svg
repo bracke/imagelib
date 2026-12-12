@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feGaussianBlur: box blurs (deviation 2 and up), the exact kernel
+       (below 2), one deviation per axis, and the edge modes. -->
+  <filter id="box"><feGaussianBlur stdDeviation="2.5"/></filter>
+  <filter id="fine"><feGaussianBlur stdDeviation="0.8"/></filter>
+  <filter id="axes" x="-0.5" width="2"><feGaussianBlur stdDeviation="4 0.5"/></filter>
+  <filter id="dup" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="1.5" edgeMode="duplicate"/></filter>
+  <rect x="4" y="4" width="16" height="16" fill="#c03" filter="url(#box)"/>
+  <circle cx="34" cy="12" r="8" fill="#2a7" filter="url(#fine)"/>
+  <rect x="8" y="28" width="12" height="12" fill="#14c" filter="url(#axes)"/>
+  <g filter="url(#dup)"><rect x="28" y="28" width="16" height="16" fill="#fc3"/><rect x="32" y="32" width="8" height="8" fill="#333"/></g>
+</svg>

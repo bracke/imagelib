@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feComponentTransfer's functions, in linear RGB and in sRGB. -->
+  <linearGradient id="g"><stop offset="0" stop-color="#000"/><stop offset="0.5" stop-color="#c84"/><stop offset="1" stop-color="#fff"/></linearGradient>
+  <filter id="table"><feComponentTransfer><feFuncR type="table" tableValues="1 0.2 0.8"/><feFuncG type="table" tableValues="0 1"/><feFuncB type="identity"/></feComponentTransfer></filter>
+  <filter id="discrete"><feComponentTransfer><feFuncR type="discrete" tableValues="0 0.5 1"/><feFuncG type="discrete" tableValues="0.2 0.9"/><feFuncB type="discrete" tableValues="1 0"/></feComponentTransfer></filter>
+  <filter id="linear" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="linear" slope="0.5" intercept="0.25"/><feFuncG type="linear" slope="2" intercept="-0.3"/><feFuncA type="linear" slope="0.8"/></feComponentTransfer></filter>
+  <filter id="gamma"><feComponentTransfer><feFuncR type="gamma" amplitude="1.2" exponent="2" offset="0.05"/><feFuncG type="gamma" exponent="0.5"/><feFuncB type="gamma" amplitude="0.5" exponent="3" offset="0.3"/></feComponentTransfer></filter>
+  <rect x="2" y="2" width="44" height="9" fill="url(#g)" filter="url(#table)"/>
+  <rect x="2" y="14" width="44" height="9" fill="url(#g)" filter="url(#discrete)"/>
+  <rect x="2" y="26" width="44" height="9" fill="url(#g)" filter="url(#linear)"/>
+  <rect x="2" y="38" width="44" height="8" fill="url(#g)" filter="url(#gamma)"/>
+</svg>

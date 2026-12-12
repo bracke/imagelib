@@ -1,4 +1,6 @@
 with Ada.Calendar;
+with Ada.Directories;
+with Ada.Environment_Variables;
 with Ada.Streams;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
@@ -45,6 +47,7 @@ package body Imagelib_Suite.SVG is
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Text (T : in out AUnit.Test_Cases.Test_Case'Class);
 
    overriding procedure Register_Tests (T : in out Case_Type) is
    begin
@@ -61,6 +64,8 @@ package body Imagelib_Suite.SVG is
         (T, Test_Truncated'Access, "every truncated prefix of an SVG is refused, never raised");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Speed'Access, "a complex icon draws at 1024 x 1024 in well under a second");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Text'Access, "text in installed fonts matches librsvg (skipped without the fonts)");
    end Register_Tests;
 
    function Bytes (Text : String) return Imagelib.Byte_Array is
@@ -196,7 +201,9 @@ package body Imagelib_Suite.SVG is
       new String'("Adwaita-x-office-presentation.svg"),
       new String'("breeze-system-file-manager.svg"),
       new String'("breeze-systemsettings.svg"),
-      new String'("Humanity-accessories-calculator.svg")];
+      new String'("Humanity-accessories-calculator.svg"),
+      --  Blurred shadows and highlights.
+      new String'("Humanity-applications-science.svg"), new String'("Humanity-applications-photography.svg")];
 
    Features : constant Name_List :=
      [new String'("arcs.svg"), new String'("joins.svg"), new String'("caps.svg"), new String'("dashes.svg"),
@@ -206,7 +213,11 @@ package body Imagelib_Suite.SVG is
       new String'("aspect-xminymax-slice.svg"), new String'("aspect-xmidymid-slice.svg"),
       new String'("aspect-none.svg"), new String'("clip.svg"), new String'("mask.svg"), new String'("opacity.svg"),
       new String'("css.svg"), new String'("entities.svg"), new String'("symbol.svg"), new String'("transforms.svg"),
-      new String'("switch.svg"), new String'("filter.svg")];
+      new String'("switch.svg"), new String'("filter.svg"), new String'("filter-blur.svg"),
+      new String'("filter-offset.svg"), new String'("filter-composite.svg"), new String'("filter-blend.svg"),
+      new String'("filter-merge.svg"), new String'("filter-transfer.svg"), new String'("filter-morphology.svg"),
+      new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg"),
+      new String'("pattern.svg"), new String'("markers.svg")];
 
    procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
@@ -334,6 +345,71 @@ package body Imagelib_Suite.SVG is
          Assert (Ada.Calendar.Clock - Start < 10.0, "a billion uses are cut short");
       end;
 
+      --  Filters asking for the unbounded: a huge region, deviation, radius
+      --  and kernel; then thousands of blurs, and thousands of results kept.
+      declare
+         use type Ada.Calendar.Time;
+         Blurs   : Unbounded_String;
+         Results : Unbounded_String;
+         Kernel  : Unbounded_String;
+         Huge    : Unbounded_String;
+         Tiles   : Unbounded_String;
+         Words   : Unbounded_String;
+         type Documents is array (Positive range <>) of Unbounded_String;
+      begin
+         for I in 1 .. 400 loop
+            Append (Kernel, " 1");
+         end loop;
+         Append (Blurs, Head & "<filter id='f'>");
+         Append (Results, Head & "<filter id='f'>");
+         for I in 1 .. 5_000 loop
+            Append (Blurs, "<feGaussianBlur stdDeviation='30'/>");
+            Append (Results, "<feFlood result='r" & Image (I) & "'/>");
+         end loop;
+         Append (Blurs, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         --  Patterns painting with patterns forty deep, filling a thousand
+         --  shapes.
+         Append (Tiles, Head);
+         for I in 1 .. 40 loop
+            Append (Tiles, "<pattern id='p" & Image (I) & "' patternUnits='userSpaceOnUse' width='3' height='3'>"
+                    & "<rect width='2' height='2' fill='url(#p" & Image (I + 1) & ") red'/></pattern>");
+         end loop;
+         for I in 1 .. 1_000 loop
+            Append (Tiles, "<rect width='30' height='30' fill='url(#p1)'/>");
+         end loop;
+         Append (Tiles, "</svg>");
+         --  Text: a quarter of a million characters, tspans nested
+         --  two hundred deep, and glyphs a billion units high.
+         Append (Words, Head & "<text font-size='1e9' rotate='1 2 3'>");
+         for I in 1 .. 200 loop
+            Append (Words, "<tspan dx='1'>");
+         end loop;
+         for I in 1 .. 25_000 loop
+            Append (Words, "Wave text ");
+         end loop;
+         for I in 1 .. 200 loop
+            Append (Words, "</tspan>");
+         end loop;
+         Append (Words, "</text></svg>");
+         Append (Results, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         Huge := To_Unbounded_String
+           (Head & "<filter id='f' x='-1e9' y='-1e9' width='3e9' height='3e9'>"
+            & "<feGaussianBlur stdDeviation='1e9'/><feMorphology radius='1e9'/>"
+            & "<feConvolveMatrix order='20' kernelMatrix='" & To_String (Kernel) & "'/>"
+            & "<feOffset dx='1e30' dy='-1e30'/></filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         for Document of Documents'[Huge, Blurs, Results, Tiles, Words] loop
+            declare
+               Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+               Img    : Imagelib.Image;
+               Status : Imagelib.Outcome;
+            begin
+               Imagelib.Decode (Bytes (To_String (Document)), Img, Status, Max_Side => 512);
+               Assert (Status = Imagelib.Decoded, "a filter bomb is drawn, got " & Status'Image);
+               Assert (Ada.Calendar.Clock - Start < 10.0, "a filter bomb is cut short");
+            end;
+         end loop;
+      end;
+
       --  Nesting deeper than the parser allows.
       Append (Deep, Head);
       for I in 1 .. 100_000 loop
@@ -367,24 +443,34 @@ package body Imagelib_Suite.SVG is
 
    procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
-      Whole : constant Imagelib.Byte_Array := S.Read ("svg/entities.svg");
-      Close : Ada.Streams.Stream_Element_Offset := Whole'Last;
+
+      procedure Truncate (Fixture : String) is
+         Whole : constant Imagelib.Byte_Array := S.Read (Fixture);
+         Close : Ada.Streams.Stream_Element_Offset := Whole'Last;
+      begin
+         --  Every prefix that stops short of the root's closing ">".
+         while Whole (Close) /= Character'Pos ('>') loop
+            Close := Close - 1;
+         end loop;
+         for Last in Whole'First - 1 .. Close - 1 loop
+            declare
+               Img    : Imagelib.Image;
+               Status : Imagelib.Outcome;
+            begin
+               Imagelib.Decode (Whole (Whole'First .. Last), Img, Status, Max_Side => 16);
+               Assert (Status in Imagelib.Malformed | Imagelib.Unknown_Format,
+                       Fixture & ": a prefix of" & Last'Image & " bytes is refused, got " & Status'Image);
+            end;
+         end loop;
+         S.Assert_Outcome (Whole, Imagelib.Decoded, Fixture & " whole");
+      end Truncate;
    begin
-      --  Every prefix that stops short of the root's closing ">".
-      while Whole (Close) /= Character'Pos ('>') loop
-         Close := Close - 1;
+      for Fixture of Name_List'[new String'("svg/entities.svg"), new String'("svg/filter-merge.svg"),
+                                new String'("svg/pattern.svg"), new String'("svg/markers.svg"),
+                                new String'("svg/text.svg")]
+      loop
+         Truncate (Fixture.all);
       end loop;
-      for Last in Whole'First - 1 .. Close - 1 loop
-         declare
-            Img    : Imagelib.Image;
-            Status : Imagelib.Outcome;
-         begin
-            Imagelib.Decode (Whole (Whole'First .. Last), Img, Status, Max_Side => 16);
-            Assert (Status in Imagelib.Malformed | Imagelib.Unknown_Format,
-                    "a prefix of" & Last'Image & " bytes is refused, got " & Status'Image);
-         end;
-      end loop;
-      S.Assert_Outcome (Whole, Imagelib.Decoded, "the whole document");
    end Test_Truncated;
 
    procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class) is
@@ -400,6 +486,95 @@ package body Imagelib_Suite.SVG is
       --  unoptimised build with every check on.
       Assert (Ada.Calendar.Clock - Start < 3.0, "drawn in" & Duration'Image (Ada.Calendar.Clock - Start) & "s");
    end Test_Speed;
+
+   --  Whether a font file is installed in the usual Linux font directories.
+   function Font_Installed (File : String) return Boolean is
+      use Ada.Directories;
+
+      function Found_In (Dir : String; Depth : Natural) return Boolean is
+         Search : Search_Type;
+         Item   : Directory_Entry_Type;
+      begin
+         if Depth > 6 or else not Exists (Dir) or else Kind (Dir) /= Directory then
+            return False;
+         end if;
+         Start_Search (Search, Dir, "", [Directory => True, Ordinary_File => True, Special_File => False]);
+         while More_Entries (Search) loop
+            Get_Next_Entry (Search, Item);
+            declare
+               Name : constant String := Simple_Name (Item);
+            begin
+               if Kind (Item) = Directory then
+                  if Name /= "." and then Name /= ".." and then Found_In (Full_Name (Item), Depth + 1) then
+                     End_Search (Search);
+                     return True;
+                  end if;
+               elsif Name = File then
+                  End_Search (Search);
+                  return True;
+               end if;
+            end;
+         end loop;
+         End_Search (Search);
+         return False;
+      exception
+         when others =>
+            return False;
+      end Found_In;
+
+      Home : constant String :=
+        (if Ada.Environment_Variables.Exists ("HOME") then Ada.Environment_Variables.Value ("HOME") else "");
+   begin
+      return Found_In ("/usr/share/fonts", 0) or else Found_In ("/usr/local/share/fonts", 0)
+        or else (Home /= ""
+                 and then (Found_In (Home & "/.fonts", 0) or else Found_In (Home & "/.local/share/fonts", 0)));
+   end Font_Installed;
+
+   procedure Test_Text (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+
+      --  A fixture checked when its fonts are installed, else skipped with
+      --  the reason printed. Glyph outlines are read exactly, so text holds
+      --  to the features' bounds: what differs is the scan conversion of
+      --  curves, as for any path.
+      Sides : constant array (1 .. 3) of Positive := [16, 48, 128];
+
+      procedure Check_With (Fixture : String; Files : String; Side : Positive := 48; Real_Icon : Boolean := False) is
+         First : Positive := Files'First;
+      begin
+         for I in Files'Range loop
+            if Files (I) = ' ' or else I = Files'Last then
+               declare
+                  File : constant String := Files (First .. (if Files (I) = ' ' then I - 1 else I));
+               begin
+                  if not Font_Installed (File) then
+                     Ada.Text_IO.Put_Line ("SKIPPED svg/" & Fixture & ": the font " & File & " is not installed");
+                     return;
+                  end if;
+               end;
+               First := I + 1;
+            end if;
+         end loop;
+         if Real_Icon then
+            Check ("svg/" & Fixture, Side, Mean_Max => 2.0, Max_Max => 96, Gzipped => True);
+         else
+            Check ("svg/" & Fixture, Side, Mean_Max => 1.0, Max_Max => 48, Gzipped => False);
+         end if;
+      end Check_With;
+   begin
+      Check_With ("text.svg", "DejaVuSans.ttf DejaVuSans-Bold.ttf DejaVuSans-Oblique.ttf");
+      Check_With ("text-lists.svg", "DejaVuSansMono.ttf");
+      --  The generic families as fontconfig resolves them on the machine the
+      --  expected image was drawn on.
+      Check_With ("text-generic.svg", "NotoSans-Regular.ttf NotoSerif-Bold.ttf DejaVuSansMono-Oblique.ttf "
+                  & "LiberationSerif-Regular.ttf LiberationSans-Regular.ttf DejaVuSans.ttf");
+      --  Real icons with text, held to the real icons' bounds: Bitstream
+      --  Vera Sans (so DejaVu Sans) and Serif (so Noto Serif).
+      for Side of Sides loop
+         Check_With ("real/Humanity-folder-templates.svg", "DejaVuSans.ttf", Side, Real_Icon => True);
+         Check_With ("real/Humanity-accessories-dictionary.svg", "NotoSerif-Regular.ttf", Side, Real_Icon => True);
+      end loop;
+   end Test_Text;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is
       Result : constant AUnit.Test_Suites.Access_Test_Suite := new AUnit.Test_Suites.Test_Suite;

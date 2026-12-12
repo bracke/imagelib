@@ -87,6 +87,9 @@ private package Imagelib.Codecs.SVG.Geometry is
    type Segment is record
       Kind       : Segment_Kind;
       P1, P2, P3 : Point;
+      --  A cubic continuing the arc the segment before began: an arc is
+      --  one segment to markers.
+      Arc_Part   : Boolean := False;
    end record;
 
    package Segment_Vectors is new Ada.Containers.Vectors (Positive, Segment);
@@ -159,6 +162,48 @@ private package Imagelib.Codecs.SVG.Geometry is
    --  @param Text The text.
    --  @param Pos Moved past them.
    procedure Skip_Separator (Text : String; Pos : in out Natural);
+
+   --  A viewBox: four numbers, width and height positive when Valid.
+   type View_Box is record
+      X, Y, W, H : Real := 0.0;
+      --  Four numbers, width and height positive.
+      Valid      : Boolean := False;
+      --  A zero width or height: nothing is drawn.
+      Empty      : Boolean := False;
+   end record;
+
+   --  Where a fitted viewBox is placed along an axis.
+   type Align is (Align_Min, Align_Mid, Align_Max);
+
+   --  A preserveAspectRatio value.
+   type Aspect is record
+      None  : Boolean := False;
+      X, Y  : Align := Align_Mid;
+      Slice : Boolean := False;
+   end record;
+
+   --  Parse a viewBox attribute.
+   --
+   --  @param Text The attribute.
+   --  @return The box (Valid False when it does not parse).
+   function Parse_View_Box (Text : String) return View_Box;
+
+   --  Parse a preserveAspectRatio attribute.
+   --
+   --  @param Text The attribute.
+   --  @return The value (xMidYMid meet when it does not parse).
+   function Parse_Aspect (Text : String) return Aspect;
+
+   --  The map fitting a viewBox into the viewport X, Y, W, H.
+   --
+   --  @param VB The viewBox.
+   --  @param X The viewport's left.
+   --  @param Y The viewport's top.
+   --  @param W The viewport's width.
+   --  @param H The viewport's height.
+   --  @param A How the box is fitted.
+   --  @return The map.
+   function Fit_Box (VB : View_Box; X, Y, W, H : Real; A : Aspect) return Matrix;
 
    package Point_Vectors is new Ada.Containers.Vectors (Natural, Point);
    package Natural_Vectors is new Ada.Containers.Vectors (Positive, Natural);

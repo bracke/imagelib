@@ -48,22 +48,22 @@ package body Imagelib.Codecs.SVG.Geometry is
 
    procedure Move_To (P : in out Path; To : Point) is
    begin
-      P.Append (Segment'(Move, To, To, To));
+      P.Append (Segment'(Move, To, To, To, False));
    end Move_To;
 
    procedure Line_To (P : in out Path; To : Point) is
    begin
-      P.Append (Segment'(Line, To, To, To));
+      P.Append (Segment'(Line, To, To, To, False));
    end Line_To;
 
    procedure Curve_To (P : in out Path; C1, C2, To : Point) is
    begin
-      P.Append (Segment'(Cubic, C1, C2, To));
+      P.Append (Segment'(Cubic, C1, C2, To, False));
    end Curve_To;
 
    procedure Close_Path (P : in out Path) is
    begin
-      P.Append (Segment'(Close, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
+      P.Append (Segment'(Close, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), False));
    end Close_Path;
 
    procedure Arc_To (P : in out Path; From : Point; RX, RY, Rotation : Real; Large, Sweep : Boolean; To : Point) is
@@ -133,6 +133,9 @@ package body Imagelib.Codecs.SVG.Geometry is
                         E  : constant Point := (if I = N then To else Map (Cos (A1), Sin (A1)));
                      begin
                         Curve_To (P, C1, C2, E);
+                        if I > 1 then
+                           P.Reference (P.Last_Index).Arc_Part := True;
+                        end if;
                      end;
                      Theta := Theta + Delta_Angle;
                   end loop;
@@ -686,5 +689,107 @@ package body Imagelib.Codecs.SVG.Geometry is
       end loop;
       return Result;
    end Bounds;
+
+   function Parse_View_Box (Text : String) return View_Box is
+      Pos    : Natural := Text'First;
+      Values : array (1 .. 4) of Real;
+      Ok     : Boolean;
+   begin
+      if Text'Length = 0 then
+         return (others => <>);
+      end if;
+      for I in Values'Range loop
+         Skip_Separator (Text, Pos);
+         Read_Number (Text, Pos, Values (I), Ok);
+         if not Ok then
+            return (others => <>);
+         end if;
+      end loop;
+      if Values (3) = 0.0 or else Values (4) = 0.0 then
+         return (Empty => True, others => <>);
+      elsif Values (3) < 0.0 or else Values (4) < 0.0 then
+         return (others => <>);
+      end if;
+      return (Values (1), Values (2), Values (3), Values (4), True, False);
+   end Parse_View_Box;
+
+   function Aspect_Of (T : String) return Aspect is
+      Result : Aspect;
+      Pos    : Natural := T'First;
+
+      function Word return String is
+         Start : Natural;
+      begin
+         while Pos <= T'Last and then T (Pos) = ' ' loop
+            Pos := Pos + 1;
+         end loop;
+         Start := Pos;
+         while Pos <= T'Last and then T (Pos) /= ' ' loop
+            Pos := Pos + 1;
+         end loop;
+         return T (Start .. Pos - 1);
+      end Word;
+
+      function Axis (S : String) return Align is
+        (if S = "Min" then Align_Min elsif S = "Max" then Align_Max else Align_Mid);
+   begin
+      declare
+         First : constant String := Word;
+         Align_Word : constant String := (if First = "defer" then Word else First);
+         Mode : constant String := Word;
+      begin
+         if Align_Word = "none" then
+            Result.None := True;
+         elsif Align_Word'Length = 8 and then Align_Word (Align_Word'First) = 'x'
+           and then Align_Word (Align_Word'First + 4) = 'Y'
+         then
+            Result.X := Axis (Align_Word (Align_Word'First + 1 .. Align_Word'First + 3));
+            Result.Y := Axis (Align_Word (Align_Word'First + 5 .. Align_Word'First + 7));
+         end if;
+         Result.Slice := Mode = "slice";
+      end;
+      return Result;
+   end Aspect_Of;
+
+   function Parse_Aspect (Text : String) return Aspect is
+      First  : Natural := Text'First;
+      Last   : Natural := Text'Last;
+   begin
+      while First <= Last and then Is_Space (Text (First)) loop
+         First := First + 1;
+      end loop;
+      while Last >= First and then Is_Space (Text (Last)) loop
+         Last := Last - 1;
+      end loop;
+      return Aspect_Of (Text (First .. Last));
+   end Parse_Aspect;
+
+   function Fit_Box (VB : View_Box; X, Y, W, H : Real; A : Aspect) return Matrix is
+      SX : Real := W / VB.W;
+      SY : Real := H / VB.H;
+   begin
+      if not A.None then
+         SX := (if A.Slice then Real'Max (SX, SY) else Real'Min (SX, SY));
+         SY := SX;
+      end if;
+      declare
+         TX : Real := X - VB.X * SX;
+         TY : Real := Y - VB.Y * SY;
+      begin
+         if not A.None then
+            case A.X is
+               when Align_Min => null;
+               when Align_Mid => TX := TX + (W - VB.W * SX) / 2.0;
+               when Align_Max => TX := TX + (W - VB.W * SX);
+            end case;
+            case A.Y is
+               when Align_Min => null;
+               when Align_Mid => TY := TY + (H - VB.H * SY) / 2.0;
+               when Align_Max => TY := TY + (H - VB.H * SY);
+            end case;
+         end if;
+         return (SX, 0.0, 0.0, SY, TX, TY);
+      end;
+   end Fit_Box;
 
 end Imagelib.Codecs.SVG.Geometry;

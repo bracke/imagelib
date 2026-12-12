@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feMorphology: erode and dilate, one radius and two. -->
+  <filter id="erode"><feMorphology operator="erode" radius="1.5"/></filter>
+  <filter id="dilate"><feMorphology operator="dilate" radius="2 1"/></filter>
+  <filter id="outline"><feMorphology in="SourceAlpha" operator="dilate" radius="1.5" result="d"/><feFlood flood-color="#222"/><feComposite in2="d" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  <path d="M4 4 h18 v6 h-12 v12 h-6 z" fill="#c33" filter="url(#erode)"/>
+  <path d="M28 6 l14 0 l-7 14 z" fill="#36c" filter="url(#dilate)"/>
+  <circle cx="24" cy="36" r="8" fill="#fc0" filter="url(#outline)"/>
+</svg>

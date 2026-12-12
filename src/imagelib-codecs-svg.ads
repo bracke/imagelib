@@ -3,16 +3,46 @@
 --  dashes), linear and radial gradients (focal points, spread methods, href
 --  inheritance), transforms, viewBox and preserveAspectRatio, nested svg,
 --  groups, use/defs/symbol, switch, opacity, clip paths and luminance masks,
---  colour-matrix filters, presentation attributes, style attributes and a
---  <style> sheet (type, class, id, attribute and descendant selectors), and
---  rasters embedded as data: URIs -- rendered anti-aliased at any size, to
---  match librsvg. No text, other filters, patterns, markers, scripting or
---  animation: an element it cannot draw is left out (a filtered one drawn
---  unfiltered), the rest is drawn.
+--  presentation attributes, style attributes and a <style> sheet (type,
+--  class, id, attribute and descendant selectors), and rasters embedded as
+--  data: URIs -- rendered anti-aliased at any size, to match librsvg.
+--
+--  Patterns (patternUnits, patternContentUnits, patternTransform, viewBox,
+--  href inheritance) paint fills and strokes: the tile drawn at device
+--  resolution and repeated through cairo's Catmull-Rom filter. Markers
+--  (marker-start, -mid, -end and the marker shorthand in CSS) go on paths,
+--  lines, polylines and polygons as librsvg places them, with markerUnits,
+--  refX/refY, orient (auto, auto-start-reverse, an angle), viewBox and
+--  overflow clipping.
+--
+--  Filters run as librsvg runs them, on 8-bit premultiplied surfaces in
+--  linearRGB or sRGB: feGaussianBlur, feOffset, feFlood, feComposite (with
+--  arithmetic), feMerge, feBlend (every mode), feColorMatrix,
+--  feComponentTransfer, feMorphology, feConvolveMatrix, feTile, feImage (an
+--  element of the document or a data: URI) and feDropShadow, with filter
+--  and primitive regions and units and result chaining. feTurbulence,
+--  feDisplacementMap and the lighting primitives are left out of the chain
+--  as a failed primitive is; BackgroundImage reads as transparent.
+--
+--  Text: text, tspan and a, with x, y, dx, dy and rotate lists (as the
+--  specification has them; librsvg takes only a list's first value and
+--  ignores rotate), text-anchor per chunk, font-family (generic families
+--  and common metric aliases mapped as fontconfig maps them), font-size,
+--  font-weight, font-style, letter-spacing, word-spacing (which librsvg
+--  ignores), xml:space, kerning from GPOS or kern, and fill and stroke on
+--  the glyph outlines through the same paths as shapes. Fonts come from
+--  Fonts (TrueType glyf faces); text with no font installed is left out.
+--  No textPath (librsvg draws none), no bidi or complex shaping, no
+--  ligatures and no font fallback per character.
+--
+--  No scripting or animation: an element it cannot draw is left out, the
+--  rest is drawn.
 --
 --  The work lives in private children: XML (the parser), CSS, Styles (the
 --  cascade), Geometry (paths, transforms), Stroker, Raster (the scan
---  converter), Images (data: URIs) and Drawing (the tree walk and paint).
+--  converter), Images (data: URIs), Surfaces and Filters (filter effects),
+--  Fonts (font discovery and glyph outlines) and Drawing (the tree walk and
+--  paint).
 package Imagelib.Codecs.SVG is
 
    --  The size the document declares: its width and height (in px, or units

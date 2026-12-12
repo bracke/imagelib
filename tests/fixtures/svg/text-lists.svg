@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- What librsvg leaves out, drawn as the SVG specification has it: x,
+       y, dx, dy and rotate lists, a tspan's lists over its own characters,
+       and word-spacing. librsvg takes only the first value of a list and
+       ignores rotate and word-spacing, so the expected image is drawn from
+       text-lists-equivalent.svg, the same placement written out in single
+       values and transforms. DejaVu Sans Mono, which has no kerning. -->
+  <g font-family="DejaVu Sans Mono" font-size="6">
+    <text x="2 10 18 26" y="8 6 8 6">wave</text>
+    <text x="2" y="18" dx="0 1 2 3" dy="0 -1 1 -1">step</text>
+    <text x="2" y="30" rotate="0 20 40 -30">turn</text>
+    <text x="24" y="30" rotate="15">tilt</text>
+    <text x="2" y="42">a<tspan x="12 18" dy="0 -2">bc</tspan>d</text>
+    <text x="26" y="42" word-spacing="3">a b c</text>
+  </g>
+</svg>

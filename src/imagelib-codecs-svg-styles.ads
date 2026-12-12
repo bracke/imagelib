@@ -47,6 +47,13 @@ private package Imagelib.Codecs.SVG.Styles is
 
    type Overflow_Kind is (Overflow_Initial, Overflow_Visible, Overflow_Hidden);
 
+   --  The colour space filter primitives work in.
+   type Interpolation is (Interpolation_Auto, Interpolation_SRGB, Interpolation_Linear);
+
+   type Font_Slant is (Upright, Italic, Oblique);
+
+   type Anchor is (Anchor_Start, Anchor_Middle, Anchor_End);
+
    --  The computed values of the properties drawn with.
    type Style is record
       --  Inherited.
@@ -65,7 +72,19 @@ private package Imagelib.Codecs.SVG.Styles is
       Current           : Color := Black;
       Visible           : Boolean := True;
       Clip_Rule         : Raster.Fill_Rule := Raster.Non_Zero;
-      Font_Size         : Real := 16.0;
+      --  librsvg's initial font size.
+      Font_Size         : Real := 12.0;
+      Font_Family       : Unbounded_String := To_Unbounded_String ("Times New Roman");
+      --  100 .. 900, 400 normal, 700 bold.
+      Font_Weight       : Positive := 400;
+      Font_Style        : Font_Slant := Upright;
+      Text_Anchor       : Anchor := Anchor_Start;
+      Letter_Spacing    : Length;
+      Word_Spacing      : Length;
+      Filter_Space      : Interpolation := Interpolation_Linear;
+      Marker_Start      : Unbounded_String;
+      Marker_Mid        : Unbounded_String;
+      Marker_End        : Unbounded_String;
       --  Not inherited.
       Opacity           : Real := 1.0;
       Display           : Boolean := True;
@@ -75,6 +94,8 @@ private package Imagelib.Codecs.SVG.Styles is
       Stop_Color        : Paint := (Kind => Solid, Value => Black, others => <>);
       Stop_Opacity      : Real := 1.0;
       Overflow          : Overflow_Kind := Overflow_Initial;
+      Flood_Color       : Paint := (Kind => Solid, Value => Black, others => <>);
+      Flood_Opacity     : Real := 1.0;
    end record;
 
    --  The style an element starts from: its parent's inherited properties,

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- Text in DejaVu Sans: kerned pairs, the three anchors, tspans with
+       dx and dy and their own fill and weight, a stroked outline, a
+       gradient over the whole text's box, letter-spacing, xml:space, an
+       italic, and a transformed text. -->
+  <linearGradient id="g"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#1c71d8"/></linearGradient>
+  <g font-family="DejaVu Sans">
+    <text x="1" y="9" font-size="9">AVATar</text>
+    <text x="47" y="9" font-size="5" text-anchor="end" fill="#26a269">end</text>
+    <text x="24" y="17" font-size="6" text-anchor="middle" fill="url(#g)">middle<tspan dx="1" dy="-1.5"
+      fill="#c64600" font-weight="bold">up</tspan>!</text>
+    <text x="1" y="27" font-size="9" fill="none" stroke="#333" stroke-width="0.4">Ok
+       <tspan font-style="italic" fill="#813d9c" stroke="none">it</tspan>  go</text>
+    <text x="1" y="36" font-size="6" letter-spacing="1.2">spaced</text>
+    <text x="30" y="36" font-size="6" xml:space="preserve">a  b <tspan x="42">c</tspan></text>
+    <text transform="translate(4 46) rotate(-8) scale(1.2 1)" font-size="7" fill="#1c71d8">Glyph</text>
+  </g>
+</svg>

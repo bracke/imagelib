@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- Patterns: user-space tiles, tiles in the object's box, content in
+       the box's units, a viewBox, a patternTransform, href inheritance, a
+       pattern as a stroke, and a pattern with nothing in it. -->
+  <defs>
+    <pattern id="checks" patternUnits="userSpaceOnUse" width="6" height="6">
+      <rect width="3" height="3" fill="#c33"/><rect x="3" y="3" width="3" height="3" fill="#36c"/>
+    </pattern>
+    <pattern id="dots" width="0.25" height="0.5">
+      <circle cx="2.5" cy="2.5" r="2" fill="#2a6"/>
+    </pattern>
+    <pattern id="stripes" patternContentUnits="objectBoundingBox" width="0.2" height="1">
+      <rect width="0.1" height="1" fill="#e90"/>
+    </pattern>
+    <pattern id="vb" patternUnits="userSpaceOnUse" width="8" height="8" viewBox="0 0 20 10">
+      <path d="M0 0 L20 10 M0 10 L20 0" stroke="#639" stroke-width="2"/>
+    </pattern>
+    <pattern id="turned" xlink:href="#checks" patternTransform="rotate(30) scale(0.8)"/>
+    <pattern id="empty" width="1" height="1"/>
+  </defs>
+  <rect x="2" y="2" width="20" height="14" fill="url(#checks)"/>
+  <rect x="26" y="2" width="20" height="10" fill="url(#dots)"/>
+  <rect x="2" y="19" width="20" height="10" fill="url(#stripes)"/>
+  <rect x="26" y="15" width="20" height="14" fill="url(#vb)" stroke="#000" stroke-width="0.5"/>
+  <circle cx="12" cy="39" r="7" fill="url(#turned)"/>
+  <rect x="28" y="34" width="16" height="10" fill="none" stroke="url(#checks)" stroke-width="3"/>
+  <rect x="30" y="36" width="12" height="6" fill="url(#empty) #f0f"/>
+</svg>

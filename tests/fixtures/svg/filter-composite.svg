@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feComposite's operators, a blue square against a red circle. -->
+  <defs>
+    <filter id="over" x="0" y="0" width="1" height="1"><feFlood flood-color="#00f" flood-opacity="0.7" x="1" y="1" width="9" height="9" result="b"/><feComposite in="b" in2="SourceGraphic" operator="over"/></filter>
+    <filter id="in" x="0" y="0" width="1" height="1"><feFlood flood-color="#00f" flood-opacity="0.7" x="11" y="1" width="9" height="9" result="b"/><feComposite in="b" in2="SourceGraphic" operator="in"/></filter>
+    <filter id="out" x="0" y="0" width="1" height="1"><feFlood flood-color="#00f" flood-opacity="0.7" x="21" y="1" width="9" height="9" result="b"/><feComposite in="b" in2="SourceGraphic" operator="out"/></filter>
+    <filter id="atop" x="0" y="0" width="1" height="1"><feFlood flood-color="#00f" flood-opacity="0.7" x="1" y="21" width="9" height="9" result="b"/><feComposite in="b" in2="SourceGraphic" operator="atop"/></filter>
+    <filter id="xor" x="0" y="0" width="1" height="1"><feFlood flood-color="#00f" flood-opacity="0.7" x="11" y="21" width="9" height="9" result="b"/><feComposite in="b" in2="SourceGraphic" operator="xor"/></filter>
+    <filter id="arith" x="0" y="0" width="1" height="1"><feFlood flood-color="#0c0" flood-opacity="0.8" x="21" y="21" width="9" height="9" result="b"/><feComposite in="SourceGraphic" in2="b" operator="arithmetic" k1="0.5" k2="0.6" k3="0.4" k4="0.05"/></filter>
+  </defs>
+  <circle cx="7" cy="7" r="5" fill="#e00" filter="url(#over)"/>
+  <circle cx="17" cy="7" r="5" fill="#e00" filter="url(#in)"/>
+  <circle cx="27" cy="7" r="5" fill="#e00" filter="url(#out)"/>
+  <circle cx="7" cy="27" r="5" fill="#e00" filter="url(#atop)"/>
+  <circle cx="17" cy="27" r="5" fill="#e00" filter="url(#xor)"/>
+  <circle cx="27" cy="27" r="5" fill="#e00" filter="url(#arith)"/>
+</svg>

@@ -3,10 +3,13 @@ with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
 with Ada.Environment_Variables;
 with Ada.Numerics.Long_Elementary_Functions;
+with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
 
 with Imagelib.Codecs.SVG.CSS;
+with Imagelib.Codecs.SVG.Filters;
+with Imagelib.Codecs.SVG.Fonts;
 with Imagelib.Codecs.SVG.Geometry;
 with Imagelib.Codecs.SVG.Images;
 with Imagelib.Codecs.SVG.Raster;
@@ -38,119 +41,15 @@ package body Imagelib.Codecs.SVG.Drawing is
    --  How deep uses may nest.
    Max_Use_Depth : constant := 24;
 
+   --  Patterns painting with patterns, at most this deep.
+   Max_Pattern_Depth : constant := 8;
+
    --  How far a curve's flattening may stray, in device pixels (cairo's).
    Tolerance : constant := 0.1;
 
    ---------------------------------------------------------------------------
    --  Viewports
    ---------------------------------------------------------------------------
-
-   type View_Box is record
-      X, Y, W, H : Real := 0.0;
-      --  Four numbers, width and height positive.
-      Valid      : Boolean := False;
-      --  A zero width or height: nothing is drawn.
-      Empty      : Boolean := False;
-   end record;
-
-   type Align is (Align_Min, Align_Mid, Align_Max);
-
-   type Aspect is record
-      None  : Boolean := False;
-      X, Y  : Align := Align_Mid;
-      Slice : Boolean := False;
-   end record;
-
-   function Parse_View_Box (Text : String) return View_Box is
-      Pos    : Natural := Text'First;
-      Values : array (1 .. 4) of Real;
-      Ok     : Boolean;
-   begin
-      if Text'Length = 0 then
-         return (others => <>);
-      end if;
-      for I in Values'Range loop
-         Skip_Separator (Text, Pos);
-         Read_Number (Text, Pos, Values (I), Ok);
-         if not Ok then
-            return (others => <>);
-         end if;
-      end loop;
-      if Values (3) = 0.0 or else Values (4) = 0.0 then
-         return (Empty => True, others => <>);
-      elsif Values (3) < 0.0 or else Values (4) < 0.0 then
-         return (others => <>);
-      end if;
-      return (Values (1), Values (2), Values (3), Values (4), True, False);
-   end Parse_View_Box;
-
-   function Parse_Aspect (Text : String) return Aspect is
-      T      : constant String := Styles.Trim (Text);
-      Result : Aspect;
-      Pos    : Natural := T'First;
-
-      function Word return String is
-         Start : Natural;
-      begin
-         while Pos <= T'Last and then T (Pos) = ' ' loop
-            Pos := Pos + 1;
-         end loop;
-         Start := Pos;
-         while Pos <= T'Last and then T (Pos) /= ' ' loop
-            Pos := Pos + 1;
-         end loop;
-         return T (Start .. Pos - 1);
-      end Word;
-
-      function Axis (S : String) return Align is
-        (if S = "Min" then Align_Min elsif S = "Max" then Align_Max else Align_Mid);
-   begin
-      declare
-         First : constant String := Word;
-         Align_Word : constant String := (if First = "defer" then Word else First);
-         Mode : constant String := Word;
-      begin
-         if Align_Word = "none" then
-            Result.None := True;
-         elsif Align_Word'Length = 8 and then Align_Word (Align_Word'First) = 'x'
-           and then Align_Word (Align_Word'First + 4) = 'Y'
-         then
-            Result.X := Axis (Align_Word (Align_Word'First + 1 .. Align_Word'First + 3));
-            Result.Y := Axis (Align_Word (Align_Word'First + 5 .. Align_Word'First + 7));
-         end if;
-         Result.Slice := Mode = "slice";
-      end;
-      return Result;
-   end Parse_Aspect;
-
-   --  The map fitting a viewBox into the viewport X, Y, W, H.
-   function Fit_Box (VB : View_Box; X, Y, W, H : Real; A : Aspect) return Matrix is
-      SX : Real := W / VB.W;
-      SY : Real := H / VB.H;
-   begin
-      if not A.None then
-         SX := (if A.Slice then Real'Max (SX, SY) else Real'Min (SX, SY));
-         SY := SX;
-      end if;
-      declare
-         TX : Real := X - VB.X * SX;
-         TY : Real := Y - VB.Y * SY;
-      begin
-         if not A.None then
-            case A.X is
-               when Align_Min => null;
-               when Align_Mid => TX := TX + (W - VB.W * SX) / 2.0;
-               when Align_Max => TX := TX + (W - VB.W * SX);
-            end case;
-            case A.Y is
-               when Align_Min => null;
-               when Align_Mid => TY := TY + (H - VB.H * SY) / 2.0;
-               when Align_Max => TY := TY + (H - VB.H * SY);
-            end case;
-         end if;
-         return (SX, 0.0, 0.0, SY, TX, TY);
-      end;
-   end Fit_Box;
 
    --  A root size attribute in user units, when it is absolute.
    function Absolute (Doc : XML.Document; N : Node_Id; Name : String; Value : out Real) return Boolean is
@@ -224,7 +123,7 @@ package body Imagelib.Codecs.SVG.Drawing is
    --  Paint sources
    ---------------------------------------------------------------------------
 
-   type Source_Kind is (Flat, Linear, Radial, Bitmap);
+   type Source_Kind is (Flat, Linear, Radial, Bitmap, Tiled);
 
    type Image_Access is access constant Image;
    type Spread_Kind is (Pad, Reflect, Repeat);
@@ -256,6 +155,13 @@ package body Imagelib.Codecs.SVG.Drawing is
       Opacity    : Real := 1.0;
       --  Bitmap: the picture, device space mapped to its pixels.
       Picture    : Image_Access;
+      --  Tiled: a pattern's tile, premultiplied, Tile_W x Tile_H pixels at
+      --  the top left of a layer Stride pixels wide, device space mapped
+      --  to its pixels.
+      Tile       : Raster.Float_Array_Access;
+      Tile_W     : Positive := 1;
+      Tile_H     : Positive := 1;
+      Stride     : Positive := 1;
    end record;
 
    procedure Flat_Color (Src : in out Paint_Source; C : Styles.Color; Opacity : Real) is
@@ -331,6 +237,56 @@ package body Imagelib.Codecs.SVG.Drawing is
                T  : constant Real := ((P.X - Src.P1.X) * DX + (P.Y - Src.P1.Y) * DY) / (DX * DX + DY * DY);
             begin
                Color_At (Src, T, R, G, B, A);
+            end;
+         when Tiled =>
+            --  Catmull-Rom between the sixteen nearest pixels of the tile
+            --  repeated: cairo's best filter at the scale the tile was
+            --  drawn at.
+            declare
+               U   : constant Real := P.X - 0.5;
+               V   : constant Real := P.Y - 0.5;
+               FU  : constant Real := Real'Floor (U);
+               FV  : constant Real := Real'Floor (V);
+               X0  : constant Integer :=
+                 Integer (FU - Real (Src.Tile_W) * Real'Floor (FU / Real (Src.Tile_W)));
+               Y0  : constant Integer :=
+                 Integer (FV - Real (Src.Tile_H) * Real'Floor (FV / Real (Src.Tile_H)));
+               FX  : constant Float := Float (U - FU);
+               FY  : constant Float := Float (V - FV);
+               Sum : array (0 .. 3) of Float := [others => 0.0];
+
+               --  The Catmull-Rom weight of a pixel at distance D.
+               function Cubic (D : Float) return Float is
+                 (if D < 1.0 then (1.5 * D - 2.5) * D * D + 1.0
+                  elsif D < 2.0 then ((-0.5 * D + 2.5) * D - 4.0) * D + 2.0
+                  else 0.0);
+            begin
+               for DY in -1 .. 2 loop
+                  declare
+                     WY : constant Float := Cubic (abs (Float (DY) - FY));
+                     PY : constant Natural := (Y0 + DY) mod Src.Tile_H;
+                  begin
+                     if WY /= 0.0 then
+                        for DX in -1 .. 2 loop
+                           declare
+                              WT : constant Float := WY * Cubic (abs (Float (DX) - FX));
+                              K  : constant Natural := 4 * (PY * Src.Stride + (X0 + DX) mod Src.Tile_W);
+                           begin
+                              for C in 0 .. 3 loop
+                                 Sum (C) := Sum (C) + WT * Src.Tile (K + C);
+                              end loop;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end loop;
+               for C in 0 .. 3 loop
+                  Sum (C) := Float'Max (0.0, Float'Min (1.0, Sum (C))) * Float (Src.Opacity);
+               end loop;
+               R := Sum (0);
+               G := Sum (1);
+               B := Sum (2);
+               A := Sum (3);
             end;
          when Bitmap =>
             --  Bilinear between the four nearest pixels, premultiplied.
@@ -429,6 +385,7 @@ package body Imagelib.Codecs.SVG.Drawing is
      (String, Node_Id, Ada.Strings.Hash, "=", XML."=");
 
    package Flag_Vectors is new Ada.Containers.Vectors (Positive, Boolean);
+   package Face_Maps is new Ada.Containers.Indefinite_Hashed_Maps (String, Natural, Ada.Strings.Hash, "=");
    package Declaration_Lists is new Ada.Containers.Vectors
      (Positive, CSS.Declaration_Vectors.Vector, CSS.Declaration_Vectors."=");
    package Style_Vectors is new Ada.Containers.Vectors (Positive, Styles.Style, Styles."=");
@@ -455,6 +412,9 @@ package body Imagelib.Codecs.SVG.Drawing is
       Visits     : Natural := Max_Visits;
       Segments   : Natural := Max_Segments;
       Use_Depth  : Natural := 0;
+      --  Filters, pattern tiles and clipped markers spend from this.
+      Filter_Work : Natural := Filters.Max_Work;
+      Pattern_Depth : Natural := 0;
       VP_W, VP_H : Real := 100.0;
       Language   : constant String := User_Language;
 
@@ -729,6 +689,9 @@ package body Imagelib.Codecs.SVG.Drawing is
 
       function Node_Bounds (N : Node_Id; M : Matrix; Depth : Natural) return Rectangle;
 
+      --  The bounds of a text element's glyphs, mapped by M.
+      function Text_Bounds (N : Node_Id; M : Matrix) return Rectangle;
+
       --  The bounds of an element's content in the space M maps from: its
       --  own user space (its transform already applied).
       function Content_Bounds (N : Node_Id; M : Matrix; Depth : Natural) return Rectangle is
@@ -756,6 +719,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                end if;
                return Result;
             end;
+         elsif Name (N) = "text" then
+            return Text_Bounds (N, M);
          elsif Name (N) in "g" | "a" | "svg" | "switch" | "symbol" then
             declare
                C : Node_Id := XML.First_Child (Doc, N);
@@ -964,12 +929,214 @@ package body Imagelib.Codecs.SVG.Drawing is
          Ok := True;
       end Gradient;
 
+      procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style);
+
+      function Is_Pattern (N : Node_Id) return Boolean is (Is_SVG (N, "pattern"));
+
+      --  A pattern as librsvg paints one: its tile drawn at the device
+      --  resolution its size comes to, then repeated. The tile is drawn at
+      --  the top left of a canvas-sized layer in Holder.
+      procedure Pattern
+        (Pat     : Node_Id;
+         CTM     : Matrix;
+         Box     : Rectangle;
+         Opacity : Real;
+         Holder  : in out Raster.Buffer;
+         Src     : out Paint_Source;
+         Ok      : out Boolean)
+      is
+         Chain  : array (1 .. 16) of Node_Id := [others => No_Node];
+         Length : Natural := 0;
+
+         function Find (Attribute : String) return Node_Id is
+         begin
+            for I in 1 .. Length loop
+               if Has (Chain (I), Attribute) then
+                  return Chain (I);
+               end if;
+            end loop;
+            return No_Node;
+         end Find;
+
+         function Value (Attribute : String) return String is
+            N : constant Node_Id := Find (Attribute);
+         begin
+            return (if N = No_Node then "" else Get (N, Attribute));
+         end Value;
+
+         Bounding : Boolean;
+
+         --  x, y, width or height: a fraction of the box, or a length.
+         function Coordinate (Attribute : String; Axis : Character) return Real is
+            L   : Styles.Length;
+            Got : Boolean;
+         begin
+            Styles.Parse_Length (Value (Attribute), L, Got);
+            if not Got then
+               return 0.0;
+            elsif Bounding then
+               return (if L.Unit = Styles.Percent then L.Value / 100.0 else Styles.Resolve (L, 1.0));
+            end if;
+            return Styles.Resolve (L, (if Axis = 'x' then VP_W else VP_H));
+         end Coordinate;
+
+         Content : Node_Id := No_Node;
+      begin
+         Src := (others => <>);
+         Ok := False;
+         declare
+            N : Node_Id := Pat;
+         begin
+            while N /= No_Node and then Length < Chain'Last loop
+               exit when (for some I in 1 .. Length => Chain (I) = N);
+               Length := Length + 1;
+               Chain (Length) := N;
+               N := Referenced (N);
+               exit when N /= No_Node and then not Is_Pattern (N);
+            end loop;
+         end;
+         --  The children of the first in the chain that has any.
+         for I in 1 .. Length loop
+            declare
+               C : Node_Id := XML.First_Child (Doc, Chain (I));
+            begin
+               while C /= No_Node loop
+                  if not XML.Is_Foreign (Doc, C) then
+                     Content := Chain (I);
+                     exit;
+                  end if;
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+            end;
+            exit when Content /= No_Node;
+         end loop;
+         if Content = No_Node or else Active (Positive (Pat)) or else Active (Positive (Content)) then
+            return;
+         end if;
+         Bounding := Value ("patternUnits") /= "userSpaceOnUse";
+         if Bounding and then not Has_Area (Box) then
+            return;
+         end if;
+         declare
+            X  : constant Real := Coordinate ("x", 'x');
+            Y  : constant Real := Coordinate ("y", 'y');
+            PW : Real := Coordinate ("width", 'x');
+            PH : Real := Coordinate ("height", 'y');
+            BW : constant Real := (if Bounding then Box.X1 - Box.X0 else 1.0);
+            BH : constant Real := (if Bounding then Box.Y1 - Box.Y0 else 1.0);
+            Coord : Matrix;
+            Content_M : Matrix := Identity;
+            Patt  : constant Matrix :=
+              (if Find ("patternTransform") = No_Node then Identity
+               else Transform_Of (Find ("patternTransform"), "patternTransform"));
+            T     : Matrix;
+            SW, SH : Real;
+            IW, IH : Integer;
+            VB    : View_Box;
+         begin
+            if Bounding then
+               Coord := Translation (Box.X0 + X * BW, Box.Y0 + Y * BH);
+               PW := PW * BW;
+               PH := PH * BH;
+            else
+               Coord := Translation (X, Y);
+            end if;
+            if not (PW > 1.0E-9 and then PH > 1.0E-9) then
+               return;
+            end if;
+            Coord := Patt * Coord;
+            VB := Parse_View_Box (Value ("viewBox"));
+            if VB.Valid then
+               declare
+                  Fit : constant Matrix := Fit_Box (VB, 0.0, 0.0, PW, PH, Parse_Aspect (Value ("preserveAspectRatio")));
+               begin
+                  --  librsvg scales the alignment's translation again.
+                  Content_M := (Fit.A, 0.0, 0.0, Fit.D, Fit.E * Fit.A, Fit.F * Fit.D);
+               end;
+            elsif Value ("patternContentUnits") = "objectBoundingBox" then
+               if not Has_Area (Box) then
+                  return;
+               end if;
+               Content_M := (Box.X1 - Box.X0, 0.0, 0.0, Box.Y1 - Box.Y0, 0.0, 0.0);
+            end if;
+            T := CTM * Patt;
+            SW := Sqrt (T.A * T.A + T.C * T.C);
+            SH := Sqrt (T.B * T.B + T.D * T.D);
+            --  Truncated, as librsvg sizes the tile; held to the canvas.
+            IW := Integer (Real'Max (-1.0, Real'Min (Real (W), Real'Truncation (PW * SW))));
+            IH := Integer (Real'Max (-1.0, Real'Min (Real (H), Real'Truncation (PH * SH))));
+            if IW < 1 or else IH < 1 then
+               return;
+            end if;
+            SW := Real (IW) / PW;
+            SH := Real (IH) / PH;
+            Coord := Coord * Scaling (1.0 / SW, 1.0 / SH);
+            Content_M := Scaling (SW, SH) * Content_M;
+            Invert (CTM * Coord, Src.Inverse, Ok);
+            if not Ok then
+               return;
+            end if;
+            Ok := False;
+            --  Each tile is a layer the size of the canvas: their nesting
+            --  and their number are bounded.
+            if Pattern_Depth >= Max_Pattern_Depth or else Filter_Work < 4 * Pixels then
+               return;
+            end if;
+            Filter_Work := Filter_Work - 4 * Pixels;
+            Raster.Allocate (Holder, 4 * Pixels);
+            declare
+               Saved_Target : constant Raster.Float_Array_Access := Target;
+               Saved_Clip   : constant Raster.Float_Array_Access := Clip;
+               Saved_W      : constant Real := VP_W;
+               Saved_H      : constant Real := VP_H;
+               Style        : constant Styles.Style := Tree_Style (Content);
+               C            : Node_Id := XML.First_Child (Doc, Content);
+
+               procedure Restore is
+               begin
+                  Target := Saved_Target;
+                  Clip := Saved_Clip;
+                  VP_W := Saved_W;
+                  VP_H := Saved_H;
+                  Active.Replace_Element (Positive (Pat), False);
+                  Active.Replace_Element (Positive (Content), False);
+                  Pattern_Depth := Pattern_Depth - 1;
+               end Restore;
+            begin
+               Target := Holder.Data;
+               Clip := null;
+               VP_W := PW;
+               VP_H := PH;
+               Active.Replace_Element (Positive (Pat), True);
+               Active.Replace_Element (Positive (Content), True);
+               Pattern_Depth := Pattern_Depth + 1;
+               while C /= No_Node loop
+                  Draw_Node (C, Content_M, Style);
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+               Restore;
+            exception
+               when others =>
+                  Restore;
+                  raise;
+            end;
+            Src.Kind := Tiled;
+            Src.Tile := Holder.Data;
+            Src.Tile_W := IW;
+            Src.Tile_H := IH;
+            Src.Stride := W;
+            Src.Opacity := Opacity;
+            Ok := Opacity > 0.0;
+         end;
+      end Pattern;
+
       procedure Resolve_Paint
         (P       : Styles.Paint;
          S       : Styles.Style;
          Opacity : Real;
          CTM     : Matrix;
          Box     : Rectangle;
+         Holder  : in out Raster.Buffer;
          Src     : out Paint_Source;
          Ok      : out Boolean)
       is
@@ -985,6 +1152,14 @@ package body Imagelib.Codecs.SVG.Drawing is
                if Is_Gradient (G) then
                   Gradient (G, CTM, Box, Opacity, Src, Ok);
                   return;
+               elsif Is_Pattern (G) then
+                  --  A pattern that cannot be drawn gives way to the
+                  --  fallback colour, as in librsvg.
+                  Pattern (G, CTM, Box, Opacity, Holder, Src, Ok);
+                  if Ok then
+                     return;
+                  end if;
+                  Src := (others => <>);
                end if;
                Kind := P.Fallback;
                Value := P.Fallback_Value;
@@ -1100,6 +1275,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       end Stroke_Coverage;
 
       procedure Draw_Shape (N : Node_Id; S : Styles.Style; CTM : Matrix) is
+         Holder : Raster.Buffer;
          P   : Path;
          Box : Raster.Pixel_Box;
          Src : Paint_Source;
@@ -1115,20 +1291,460 @@ package body Imagelib.Codecs.SVG.Drawing is
          end if;
          Object_Box := Geometry.Bounds (P, Identity);
          if S.Fill.Kind /= Styles.No_Paint then
-            Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Object_Box, Src, Ok);
+            Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Object_Box, Holder, Src, Ok);
             if Ok then
                Fill_Coverage (P, CTM, S.Fill_Rule, Box);
                Composite (Box, Src);
             end if;
          end if;
          if S.Stroke.Kind /= Styles.No_Paint then
-            Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Object_Box, Src, Ok);
+            Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Object_Box, Holder, Src, Ok);
             if Ok then
                Stroke_Coverage (P, S, CTM, Box);
                Composite (Box, Src);
             end if;
          end if;
       end Draw_Shape;
+
+      ------------------------------------------------------------------------
+      --  Text
+      ------------------------------------------------------------------------
+
+      --  The faces opened for this drawing, by file.
+      Max_Faces  : constant := 8;
+      Faces      : array (1 .. Max_Faces) of Fonts.Face;
+      Face_Paths : array (1 .. Max_Faces) of Ada.Strings.Unbounded.Unbounded_String;
+      Face_Count : Natural := 0;
+      Face_Cache : Face_Maps.Map;
+
+      function Find_Face (S : Styles.Style) return Natural;
+
+      --  The face a style's font comes from: a slot of Faces, or 0.
+      function Face_For (S : Styles.Style) return Natural is
+         Key : constant String :=
+           US (S.Font_Family) & "|" & S.Font_Weight'Image & "|" & Styles.Font_Slant'Image (S.Font_Style);
+         Slot : Natural;
+      begin
+         if Face_Cache.Contains (Key) then
+            return Face_Cache.Element (Key);
+         end if;
+         Slot := Find_Face (S);
+         Face_Cache.Insert (Key, Slot);
+         return Slot;
+      end Face_For;
+
+      function Find_Face (S : Styles.Style) return Natural is
+         Path : constant String :=
+           Fonts.Find (US (S.Font_Family), S.Font_Weight, Styles."/=" (S.Font_Style, Styles.Upright));
+         Ok   : Boolean;
+      begin
+         if Path = "" then
+            return 0;
+         end if;
+         for I in 1 .. Face_Count loop
+            if US (Face_Paths (I)) = Path then
+               return I;
+            end if;
+         end loop;
+         if Face_Count = Max_Faces then
+            return 0;
+         end if;
+         Fonts.Open (Faces (Face_Count + 1), Path, Ok);
+         if not Ok then
+            return 0;
+         end if;
+         Face_Count := Face_Count + 1;
+         Face_Paths (Face_Count) := Ada.Strings.Unbounded.To_Unbounded_String (Path);
+         return Face_Count;
+      end Find_Face;
+
+      --  A glyph placed: its face and glyph, its origin on the baseline and
+      --  its rotation (degrees), its size, and the style it is painted with.
+      type Placed_Glyph is record
+         Face   : Natural := 0;
+         Glyph  : Natural := 0;
+         X, Y   : Real := 0.0;
+         Rotate : Real := 0.0;
+         Size   : Real := 0.0;
+         Style  : Positive := 1;
+      end record;
+      package Glyph_Vectors is new Ada.Containers.Vectors (Positive, Placed_Glyph);
+
+      --  The most characters one text element lays out.
+      Max_Characters : constant := 100_000;
+
+      --  Lay a text element out as librsvg does: its character data,
+      --  white space normalised per xml:space, cut into chunks where a
+      --  character is positioned absolutely, each chunk anchored by
+      --  text-anchor; glyph advances, kerning, letter- and word-spacing,
+      --  and the x, y, dx, dy and rotate lists of the text and its tspans.
+      procedure Layout_Text
+        (T      : Node_Id;
+         S      : Styles.Style;
+         Glyphs : out Glyph_Vectors.Vector;
+         Styles_Used : out Style_Vectors.Vector)
+      is
+         type Char_Info is record
+            Code       : Natural := 0;
+            Style      : Positive := 1;
+            Run        : Node_Id := No_Node;
+            Has_X, Has_Y : Boolean := False;
+            X, Y, DX, DY : Real := 0.0;
+            Rotate     : Real := 0.0;
+            Anchor     : Styles.Anchor := Styles.Anchor_Start;
+         end record;
+         package Char_Vectors is new Ada.Containers.Vectors (Positive, Char_Info);
+         Chars : Char_Vectors.Vector;
+
+         --  The numbers of a list attribute, as lengths resolved on an axis.
+         type Real_List is array (Positive range <>) of Real;
+
+         function List_Of (N : Node_Id; Attribute : String; Axis : Character; Font_Size : Real) return Real_List is
+            Text  : constant String := Get (N, Attribute);
+            Pos   : Natural := Text'First;
+            Out_L : Real_List (1 .. Text'Length / 2 + 1);
+            Count : Natural := 0;
+         begin
+            loop
+               Skip_Separator (Text, Pos);
+               exit when Pos > Text'Last or else Count = Out_L'Last;
+               declare
+                  Start : constant Natural := Pos;
+                  L     : Styles.Length;
+                  Ok    : Boolean;
+               begin
+                  while Pos <= Text'Last and then Text (Pos) not in ' ' | ',' | ASCII.HT | ASCII.LF | ASCII.CR loop
+                     Pos := Pos + 1;
+                  end loop;
+                  Styles.Parse_Length (Text (Start .. Pos - 1), L, Ok);
+                  exit when not Ok;
+                  Count := Count + 1;
+                  Out_L (Count) :=
+                    (if Axis = 'a' then L.Value
+                     else Styles.Resolve (L, (if Axis = 'x' then VP_W else VP_H), Font_Size));
+               end;
+            end loop;
+            return Out_L (1 .. Count);
+         end List_Of;
+
+         --  Whether xml:space="preserve" holds at a node.
+         function Preserved (N : Node_Id) return Boolean is
+            P : Node_Id := N;
+         begin
+            while P /= No_Node loop
+               if Has (P, "xml:space") then
+                  return Get (P, "xml:space") = "preserve";
+               end if;
+               P := XML.Parent (Doc, P);
+            end loop;
+            return False;
+         end Preserved;
+
+         --  Append the characters of a run of character data.
+         procedure Add_Run (N : Node_Id; Style : Positive) is
+            Raw  : constant String := XML.Text (Doc, N);
+            Keep : constant Boolean := Preserved (N);
+            First : Natural := Raw'First;
+            Last  : Natural := Raw'Last;
+            Was_Space : Boolean := False;
+            I : Natural;
+
+            function Space (C : Character) return Boolean is (C in ' ' | ASCII.HT | ASCII.LF | ASCII.CR);
+
+            procedure Put (Code : Natural) is
+            begin
+               if Natural (Chars.Length) < Max_Characters then
+                  Chars.Append (Char_Info'(Code => Code, Style => Style, Run => N, others => <>));
+               end if;
+            end Put;
+         begin
+            if not Keep then
+               if XML.Previous_Sibling (Doc, N) = No_Node then
+                  while First <= Last and then Space (Raw (First)) loop
+                     First := First + 1;
+                  end loop;
+               end if;
+               if XML.Next_Sibling (Doc, N) = No_Node then
+                  while Last >= First and then Space (Raw (Last)) loop
+                     Last := Last - 1;
+                  end loop;
+               end if;
+            end if;
+            I := First;
+            while I <= Last loop
+               declare
+                  C    : constant Natural := Character'Pos (Raw (I));
+                  Code : Natural := C;
+                  Size : Positive := 1;
+               begin
+                  if C >= 16#F0# and then I + 3 <= Last then
+                     Code := (C mod 8) * 2 ** 18 + (Character'Pos (Raw (I + 1)) mod 64) * 2 ** 12
+                       + (Character'Pos (Raw (I + 2)) mod 64) * 64 + Character'Pos (Raw (I + 3)) mod 64;
+                     Size := 4;
+                  elsif C >= 16#E0# and then I + 2 <= Last then
+                     Code := (C mod 16) * 2 ** 12 + (Character'Pos (Raw (I + 1)) mod 64) * 64
+                       + Character'Pos (Raw (I + 2)) mod 64;
+                     Size := 3;
+                  elsif C >= 16#C0# and then I + 1 <= Last then
+                     Code := (C mod 32) * 64 + Character'Pos (Raw (I + 1)) mod 64;
+                     Size := 2;
+                  end if;
+                  I := I + Size;
+                  if Keep then
+                     Put ((if Code in 9 | 10 | 13 then 32 else Code));
+                  elsif Code in 10 | 13 then
+                     null;
+                  elsif Code in 9 | 32 then
+                     if not Was_Space then
+                        Put (32);
+                     end if;
+                     Was_Space := True;
+                  else
+                     Put (Code);
+                     Was_Space := False;
+                  end if;
+               end;
+            end loop;
+         end Add_Run;
+
+         --  The characters of an element and its descendants, then its
+         --  position lists applied to them (an inner list's values already
+         --  set stand).
+         procedure Walk (N : Node_Id; Parent_Style : Styles.Style; Depth : Natural) is
+            NS    : constant Styles.Style := (if N = T then Parent_Style else Cascade (N, Parent_Style));
+            First : constant Positive := Natural (Chars.Length) + 1;
+            Index : Positive;
+            C     : Node_Id := XML.First_Child (Doc, N);
+         begin
+            if Depth > 32 or else not NS.Display or else Visits = 0 then
+               return;
+            end if;
+            Visits := Visits - 1;
+            Styles_Used.Append (NS);
+            Index := Positive (Styles_Used.Length);
+            while C /= No_Node loop
+               if XML.Is_Text (Doc, C) then
+                  Add_Run (C, Index);
+               elsif not XML.Is_Foreign (Doc, C) and then Name (C) in "tspan" | "a" then
+                  Walk (C, NS, Depth + 1);
+               end if;
+               C := XML.Next_Sibling (Doc, C);
+            end loop;
+            declare
+               Last : constant Natural := Natural (Chars.Length);
+               XS   : constant Real_List := List_Of (N, "x", 'x', NS.Font_Size);
+               YS   : constant Real_List := List_Of (N, "y", 'y', NS.Font_Size);
+               DXS  : constant Real_List := List_Of (N, "dx", 'x', NS.Font_Size);
+               DYS  : constant Real_List := List_Of (N, "dy", 'y', NS.Font_Size);
+               RS   : constant Real_List := List_Of (N, "rotate", 'a', NS.Font_Size);
+            begin
+               --  Applied outermost last, so the inner lists, applied
+               --  first, are what a character keeps; recorded as set by
+               --  marking, outer lists fill only what is unset.
+               for K in First .. Last loop
+                  declare
+                     Ch : Char_Info renames Chars.Reference (K);
+                     I  : constant Positive := K - First + 1;
+                  begin
+                     if I <= XS'Last and then not Ch.Has_X then
+                        Ch.Has_X := True;
+                        Ch.X := XS (I);
+                        Ch.Anchor := NS.Text_Anchor;
+                     end if;
+                     if I <= YS'Last and then not Ch.Has_Y then
+                        Ch.Has_Y := True;
+                        Ch.Y := YS (I);
+                        if I > XS'Last then
+                           Ch.Anchor := NS.Text_Anchor;
+                        end if;
+                     end if;
+                     if I <= DXS'Last and then Ch.DX = 0.0 then
+                        Ch.DX := DXS (I);
+                     end if;
+                     if I <= DYS'Last and then Ch.DY = 0.0 then
+                        Ch.DY := DYS (I);
+                     end if;
+                  end;
+               end loop;
+               if RS'Length > 0 then
+                  for K in First .. Last loop
+                     declare
+                        Ch : Char_Info renames Chars.Reference (K);
+                     begin
+                        if Ch.Style = Index or else Ch.Rotate = 0.0 then
+                           Ch.Rotate := RS (Integer'Min (RS'Last, K - First + 1));
+                        end if;
+                     end;
+                  end loop;
+               end if;
+            end;
+         end Walk;
+      begin
+         Glyphs.Clear;
+         Styles_Used.Clear;
+         Walk (T, S, 0);
+         if Chars.Is_Empty then
+            return;
+         end if;
+         --  A text without x or y starts at 0, 0.
+         if not Chars (1).Has_X then
+            Chars.Reference (1).Has_X := True;
+            Chars.Reference (1).Anchor := S.Text_Anchor;
+         end if;
+         if not Chars (1).Has_Y then
+            Chars.Reference (1).Has_Y := True;
+         end if;
+         declare
+            Pen_X, Pen_Y : Real := 0.0;
+            First : Positive := 1;
+         begin
+            while First <= Chars.Last_Index loop
+               declare
+                  Last : Positive := First;
+                  Start_X : constant Real := (if Chars (First).Has_X then Chars (First).X else Pen_X);
+                  Start_Y : constant Real := (if Chars (First).Has_Y then Chars (First).Y else Pen_Y);
+                  X, Y : Real := 0.0;
+                  Prev_Face, Prev_Glyph : Natural := 0;
+                  Prev_Run : Node_Id := No_Node;
+                  Chunk_Start : constant Natural := Natural (Glyphs.Length);
+                  Shift : Real;
+               begin
+                  while Last < Chars.Last_Index
+                    and then not (Chars (Last + 1).Has_X or else Chars (Last + 1).Has_Y)
+                  loop
+                     Last := Last + 1;
+                  end loop;
+                  for K in First .. Last loop
+                     declare
+                        Ch   : constant Char_Info := Chars (K);
+                        CS   : Styles.Style renames Styles_Used (Ch.Style);
+                        Face : constant Natural := Face_For (CS);
+                        Size : constant Real := CS.Font_Size;
+                     begin
+                        if K > First then
+                           X := X + Ch.DX;
+                           Y := Y + Ch.DY;
+                        end if;
+                        if Face > 0 then
+                           declare
+                              Glyph : constant Natural := Fonts.Glyph_Of (Faces (Face), Ch.Code);
+                              Scale : constant Real := Size / Real (Fonts.Units_Per_Em (Faces (Face)));
+                           begin
+                              if Prev_Face = Face and then Prev_Run = Ch.Run then
+                                 X := X + Real (Fonts.Kerning (Faces (Face), Prev_Glyph, Glyph)) * Scale;
+                              end if;
+                              Glyphs.Append (Placed_Glyph'(Face, Glyph, X, Y, Ch.Rotate, Size, Ch.Style));
+                              X := X + Real (Fonts.Advance (Faces (Face), Glyph)) * Scale
+                                + Styles.Resolve (CS.Letter_Spacing, VP_W, Size);
+                              if Ch.Code = 32 then
+                                 X := X + Styles.Resolve (CS.Word_Spacing, VP_W, Size);
+                              end if;
+                              Prev_Face := Face;
+                              Prev_Glyph := Glyph;
+                              Prev_Run := Ch.Run;
+                           end;
+                        end if;
+                     end;
+                  end loop;
+                  Shift := (case Chars (First).Anchor is
+                               when Styles.Anchor_Start => 0.0,
+                               when Styles.Anchor_Middle => -X / 2.0,
+                               when Styles.Anchor_End => -X);
+                  for G in Chunk_Start + 1 .. Natural (Glyphs.Length) loop
+                     declare
+                        P : Placed_Glyph renames Glyphs.Reference (G);
+                     begin
+                        P.X := P.X + Start_X + Shift + Chars (First).DX;
+                        P.Y := P.Y + Start_Y + Chars (First).DY;
+                     end;
+                  end loop;
+                  Pen_X := Start_X + X + Shift + Chars (First).DX;
+                  Pen_Y := Start_Y + Y + Chars (First).DY;
+                  First := Last + 1;
+               end;
+            end loop;
+         end;
+      end Layout_Text;
+
+      --  A placed glyph's outline, in the text's user space.
+      procedure Glyph_Path (G : Placed_Glyph; P : in out Path) is
+         Scale : constant Real := G.Size / Real (Fonts.Units_Per_Em (Faces (G.Face)));
+         R     : constant Real := G.Rotate * Ada.Numerics.Pi / 180.0;
+      begin
+         Fonts.Outline
+           (Faces (G.Face), G.Glyph,
+            Translation (G.X, G.Y) * (Cos (R), Sin (R), -Sin (R), Cos (R), 0.0, 0.0) * Scaling (Scale, -Scale),
+            P, Segments);
+      end Glyph_Path;
+
+      function Text_Bounds (N : Node_Id; M : Matrix) return Rectangle is
+         Glyphs : Glyph_Vectors.Vector;
+         Used   : Style_Vectors.Vector;
+         P      : Path;
+      begin
+         Layout_Text (N, Tree_Style (N), Glyphs, Used);
+         for G of Glyphs loop
+            Glyph_Path (G, P);
+         end loop;
+         return Geometry.Bounds (P, M);
+      end Text_Bounds;
+
+      --  Draw a text element: each run of glyphs of one style filled, then
+      --  stroked, its paint's box the whole text's.
+      procedure Draw_Text (N : Node_Id; S : Styles.Style; CTM : Matrix) is
+         Glyphs : Glyph_Vectors.Vector;
+         Used   : Style_Vectors.Vector;
+         Whole  : Path;
+         Box    : Rectangle;
+      begin
+         Layout_Text (N, S, Glyphs, Used);
+         if Glyphs.Is_Empty then
+            return;
+         end if;
+         for G of Glyphs loop
+            Glyph_Path (G, Whole);
+         end loop;
+         Box := Geometry.Bounds (Whole, Identity);
+         declare
+            First : Positive := 1;
+         begin
+            while First <= Glyphs.Last_Index loop
+               declare
+                  Last   : Positive := First;
+                  RS     : constant Styles.Style := Used (Glyphs (First).Style);
+                  P      : Path;
+                  Holder : Raster.Buffer;
+                  Src    : Paint_Source;
+                  Ok     : Boolean;
+                  Cover  : Raster.Pixel_Box;
+               begin
+                  while Last < Glyphs.Last_Index and then Glyphs (Last + 1).Style = Glyphs (First).Style loop
+                     Last := Last + 1;
+                  end loop;
+                  for K in First .. Last loop
+                     Glyph_Path (Glyphs (K), P);
+                  end loop;
+                  if RS.Visible and then not P.Is_Empty then
+                     if RS.Fill.Kind /= Styles.No_Paint then
+                        Resolve_Paint (RS.Fill, RS, RS.Fill_Opacity, CTM, Box, Holder, Src, Ok);
+                        if Ok then
+                           Fill_Coverage (P, CTM, RS.Fill_Rule, Cover);
+                           Composite (Cover, Src);
+                        end if;
+                     end if;
+                     if RS.Stroke.Kind /= Styles.No_Paint then
+                        Resolve_Paint (RS.Stroke, RS, RS.Stroke_Opacity, CTM, Box, Holder, Src, Ok);
+                        if Ok then
+                           Stroke_Coverage (P, RS, CTM, Cover);
+                           Composite (Cover, Src);
+                        end if;
+                     end if;
+                  end if;
+                  First := Last + 1;
+               end;
+            end loop;
+         end;
+      end Draw_Text;
 
       ------------------------------------------------------------------------
       --  Clips, masks and layers
@@ -1245,8 +1861,6 @@ package body Imagelib.Codecs.SVG.Drawing is
             raise;
       end Render_Clip;
 
-      procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style);
-
       --  Coverage of a rectangle (user space, mapped by M), times the current
       --  clip, into Into.
       procedure Rectangle_Coverage (M : Matrix; X, Y, RW, RH : Real; Into : in out Raster.Float_Array) is
@@ -1330,172 +1944,93 @@ package body Imagelib.Codecs.SVG.Drawing is
             Active.Replace_Element (Positive (Mask_Node), False);
             Target := Saved_Target;
             Clip := Saved_Clip;
-            --  Luminance from premultiplied colour, with librsvg's weights.
+            --  Luminance from premultiplied colour held in bytes, with
+            --  librsvg's weights and its rounding down.
             for I in 0 .. Pixels - 1 loop
-               Into (I) := Float'Min (1.0, (Layer.Data (4 * I) * 14_042.0 + Layer.Data (4 * I + 1) * 47_219.0
-                                             + Layer.Data (4 * I + 2) * 4_750.0) / 65_536.0);
+               declare
+                  function Level (V : Float) return Long_Long_Integer is
+                    (Long_Long_Integer (Float'Floor (Float'Max (0.0, Float'Min (1.0, V)) * 255.0 + 0.5)));
+                  Sum : constant Long_Long_Integer :=
+                    (Level (Layer.Data (4 * I)) * 14_042 + Level (Layer.Data (4 * I + 1)) * 47_240
+                     + Level (Layer.Data (4 * I + 2)) * 4_769) * 255 / 2 ** 24;
+               begin
+                  Into (I) := Float (Long_Long_Integer'Min (255, Sum)) / 255.0;
+               end;
             end loop;
          end;
       end Render_Mask;
 
-      type Color_Matrix is array (0 .. 3, 0 .. 4) of Real;
-
-      Identity_Colors : constant Color_Matrix :=
-        [0 => [1.0, 0.0, 0.0, 0.0, 0.0], 1 => [0.0, 1.0, 0.0, 0.0, 0.0],
-         2 => [0.0, 0.0, 1.0, 0.0, 0.0], 3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
-
-      --  A filter of colour matrices alone, folded into one: the filters
-      --  icons use to recolour a mask. Anything else is not drawn (False),
-      --  and the element is drawn unfiltered.
-      procedure Simple_Filter (F : Node_Id; Result : out Color_Matrix; Linear : out Boolean; Ok : out Boolean) is
-         C     : Node_Id := XML.First_Child (Doc, F);
-         First : Boolean := True;
-         Last_Result : Ada.Strings.Unbounded.Unbounded_String;
+      --  An element's bounding box as cairo's path extents give it to
+      --  librsvg: its content's extents in device space, mapped back to its
+      --  user space and boxed again (a rotated box comes back larger).
+      function Cairo_Bounds (N : Node_Id; CTM : Matrix) return Rectangle is
+         Device  : constant Rectangle := Content_Bounds (N, CTM, 0);
+         Inverse : Matrix;
+         Ok      : Boolean;
+         Result  : Rectangle := Empty_Rectangle;
       begin
-         Result := Identity_Colors;
-         Ok := False;
-         Linear := Get (F, "color-interpolation-filters") /= "sRGB";
-         while C /= No_Node loop
-            if not Is_SVG (C, "feColorMatrix") then
+         Invert (CTM, Inverse, Ok);
+         if not Ok or else Is_Empty (Device) then
+            return Content_Bounds (N, Identity, 0);
+         end if;
+         Include (Result, Apply (Inverse, (Device.X0, Device.Y0)));
+         Include (Result, Apply (Inverse, (Device.X1, Device.Y0)));
+         Include (Result, Apply (Inverse, (Device.X0, Device.Y1)));
+         Include (Result, Apply (Inverse, (Device.X1, Device.Y1)));
+         return Result;
+      end Cairo_Bounds;
+
+      --  Draw an element into a layer of its own (feImage): user space M,
+      --  its style inherited from Parent's.
+      procedure Draw_Element (N : Node_Id; Parent : Node_Id; M : Matrix; Into : Raster.Float_Array_Access) is
+         Saved_Target : constant Raster.Float_Array_Access := Target;
+         Saved_Clip   : constant Raster.Float_Array_Access := Clip;
+      begin
+         Target := Into;
+         Clip := null;
+         Draw_Node (N, M, Tree_Style (Parent));
+         Target := Saved_Target;
+         Clip := Saved_Clip;
+      exception
+         when others =>
+            Target := Saved_Target;
+            Clip := Saved_Clip;
+            raise;
+      end Draw_Element;
+
+      --  Run an element's filter over its layer.
+      procedure Run_Filter
+        (Filter_Node : Node_Id; S : Styles.Style; CTM : Matrix; Box : Rectangle; Layer : in out Raster.Float_Array)
+      is
+         --  FillPaint and StrokePaint: the paint over the whole canvas.
+         procedure Paint_Layer (Fill : Boolean; Into : Raster.Float_Array_Access) is
+            Holder : Raster.Buffer;
+            Src : Paint_Source;
+            Ok  : Boolean;
+         begin
+            if Fill then
+               Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Box, Holder, Src, Ok);
+            else
+               Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Box, Holder, Src, Ok);
+            end if;
+            if not Ok then
                return;
             end if;
-            declare
-               Input : constant String := Get (C, "in");
-               Kind  : constant String := (if Has (C, "type") then Get (C, "type") else "matrix");
-               Text  : constant String := Get (C, "values");
-               M     : Color_Matrix := Identity_Colors;
-               Pos   : Natural := Text'First;
-               Got   : Boolean;
-               V     : Real;
-            begin
-               if not (Input = "" or else (First and then Input = "SourceGraphic")
-                       or else (not First and then Input = US (Last_Result)))
-               then
-                  return;
-               end if;
-               if Has (C, "color-interpolation-filters") then
-                  Linear := Get (C, "color-interpolation-filters") /= "sRGB";
-               end if;
-               if Kind = "matrix" then
-                  if Text /= "" then
-                     for Row in 0 .. 3 loop
-                        for Col in 0 .. 4 loop
-                           Skip_Separator (Text, Pos);
-                           Read_Number (Text, Pos, M (Row, Col), Got);
-                           if not Got then
-                              return;
-                           end if;
-                        end loop;
-                     end loop;
-                  end if;
-               elsif Kind = "saturate" then
-                  Skip_Separator (Text, Pos);
-                  Read_Number (Text, Pos, V, Got);
-                  if not Got then
-                     V := 1.0;
-                  end if;
-                  M := [0 => [0.213 + 0.787 * V, 0.715 - 0.715 * V, 0.072 - 0.072 * V, 0.0, 0.0],
-                        1 => [0.213 - 0.213 * V, 0.715 + 0.285 * V, 0.072 - 0.072 * V, 0.0, 0.0],
-                        2 => [0.213 - 0.213 * V, 0.715 - 0.715 * V, 0.072 + 0.928 * V, 0.0, 0.0],
-                        3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
-               elsif Kind = "hueRotate" then
-                  Skip_Separator (Text, Pos);
-                  Read_Number (Text, Pos, V, Got);
-                  if not Got then
-                     V := 0.0;
-                  end if;
+            for Y in 0 .. H - 1 loop
+               for X in 0 .. W - 1 loop
                   declare
-                     A  : constant Real := V * Ada.Numerics.Pi / 180.0;
-                     CA : constant Real := Cos (A);
-                     SA : constant Real := Sin (A);
+                     K : constant Natural := 4 * (Y * W + X);
                   begin
-                     M := [0 => [0.213 + CA * 0.787 - SA * 0.213, 0.715 - CA * 0.715 - SA * 0.715,
-                                 0.072 - CA * 0.072 + SA * 0.928, 0.0, 0.0],
-                           1 => [0.213 - CA * 0.213 + SA * 0.143, 0.715 + CA * 0.285 + SA * 0.140,
-                                 0.072 - CA * 0.072 - SA * 0.283, 0.0, 0.0],
-                           2 => [0.213 - CA * 0.213 - SA * 0.787, 0.715 - CA * 0.715 + SA * 0.715,
-                                 0.072 + CA * 0.928 + SA * 0.072, 0.0, 0.0],
-                           3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
+                     Sample (Src, Real (X) + 0.5, Real (Y) + 0.5, Into (K), Into (K + 1), Into (K + 2), Into (K + 3));
                   end;
-               elsif Kind = "luminanceToAlpha" then
-                  M := [0 => [0.0, 0.0, 0.0, 0.0, 0.0], 1 => [0.0, 0.0, 0.0, 0.0, 0.0],
-                        2 => [0.0, 0.0, 0.0, 0.0, 0.0], 3 => [0.2125, 0.7154, 0.0721, 0.0, 0.0]];
-               else
-                  return;
-               end if;
-               --  This matrix after those before it.
-               declare
-                  Product : Color_Matrix;
-               begin
-                  for Row in 0 .. 3 loop
-                     for Col in 0 .. 4 loop
-                        Product (Row, Col) := (if Col = 4 then M (Row, 4) else 0.0);
-                        for K in 0 .. 3 loop
-                           Product (Row, Col) := Product (Row, Col) + M (Row, K) * Result (K, Col);
-                        end loop;
-                     end loop;
-                  end loop;
-                  Result := Product;
-               end;
-               Last_Result := Ada.Strings.Unbounded.To_Unbounded_String (Get (C, "result"));
-               First := False;
-            end;
-            C := XML.Next_Sibling (Doc, C);
-         end loop;
-         --  A matrix that makes alpha from nothing would paint the whole
-         --  filter region; that region is not modelled, so it is refused.
-         Ok := not First and then Result (3, 4) = 0.0;
-      end Simple_Filter;
-
-      function To_Linear (V : Float) return Float is
-        (if V <= 0.040_45 then V / 12.92 else Float (((Real (V) + 0.055) / 1.055) ** 2.4));
-
-      function To_SRGB (V : Float) return Float is
-        (if V <= 0.003_130_8 then V * 12.92 else Float (1.055 * Real (V) ** (1.0 / 2.4) - 0.055));
-
-      --  Apply a colour matrix to a layer, on straight colour.
-      procedure Apply_Filter (Layer : in out Raster.Float_Array; M : Color_Matrix; Linear : Boolean) is
+               end loop;
+            end loop;
+         end Paint_Layer;
       begin
-         for I in 0 .. Pixels - 1 loop
-            declare
-               K : constant Natural := 4 * I;
-               A : constant Float := Layer (K + 3);
-            begin
-               if A > 0.0 then
-                  declare
-                     In_C  : array (0 .. 3) of Float :=
-                       [Layer (K) / A, Layer (K + 1) / A, Layer (K + 2) / A, A];
-                     Out_C : array (0 .. 3) of Float;
-                  begin
-                     if Linear then
-                        for C in 0 .. 2 loop
-                           In_C (C) := To_Linear (Float'Min (1.0, In_C (C)));
-                        end loop;
-                     end if;
-                     for Row in 0 .. 3 loop
-                        declare
-                           V : Real := M (Row, 4);
-                        begin
-                           for Col in 0 .. 3 loop
-                              V := V + M (Row, Col) * Real (In_C (Col));
-                           end loop;
-                           Out_C (Row) := Float (Real'Max (0.0, Real'Min (1.0, V)));
-                        end;
-                     end loop;
-                     if Linear then
-                        for C in 0 .. 2 loop
-                           Out_C (C) := To_SRGB (Out_C (C));
-                        end loop;
-                     end if;
-                     for C in 0 .. 2 loop
-                        Layer (K + C) := Out_C (C) * Out_C (3);
-                     end loop;
-                     Layer (K + 3) := Out_C (3);
-                  end;
-               end if;
-            end;
-         end loop;
-      end Apply_Filter;
+         Filters.Apply
+           (Doc, Filter_Node, Layer, W, H, CTM, Box, VP_W, VP_H, Bounds, Filter_Work, Tree_Style'Access,
+            Lookup'Access, Draw_Element'Access, Paint_Layer'Access);
+      end Run_Filter;
 
       --  Draw an element's content (Content) with its filter (colour
       --  matrices only), opacity, clip path and mask: through a layer when
@@ -1510,15 +2045,10 @@ package body Imagelib.Codecs.SVG.Drawing is
          Mask_Node : constant Node_Id := Lookup_Element (US (S.Mask), "mask");
          Box       : Rectangle := Empty_Rectangle;
          Filter_Node : constant Node_Id := Lookup_Element (US (S.Filter), "filter");
-         Filter    : Color_Matrix;
-         Linear    : Boolean;
-         Filtered  : Boolean := False;
+         Filtered  : constant Boolean := Filter_Node /= No_Node;
       begin
          if S.Opacity <= 0.0 then
             return;
-         end if;
-         if Filter_Node /= No_Node then
-            Simple_Filter (Filter_Node, Filter, Linear, Filtered);
          end if;
          if Clip_Node /= No_Node or else Mask_Node /= No_Node then
             Box := Content_Bounds (N, Identity, 0);
@@ -1568,7 +2098,7 @@ package body Imagelib.Codecs.SVG.Drawing is
             Target := Saved_Target;
             Clip := Saved_Clip;
             if Filtered then
-               Apply_Filter (Layer.Data.all, Filter, Linear);
+               Run_Filter (Filter_Node, S, CTM, Cairo_Bounds (N, CTM), Layer.Data.all);
             end if;
             if Clip_Node /= No_Node or else Mask_Node /= No_Node or else Clip /= null then
                Raster.Allocate (Factor, Pixels);
@@ -1733,6 +2263,359 @@ package body Imagelib.Codecs.SVG.Drawing is
          return True;
       end Passes;
 
+      ------------------------------------------------------------------------
+      --  Markers
+      ------------------------------------------------------------------------
+
+      --  A marker's orientation: auto, auto-start-reverse or an angle.
+      type Orientation is (Orient_Angle, Orient_Auto, Orient_Auto_Reverse);
+
+      --  Draw one marker at (X, Y) of a shape in user space CTM, turned to
+      --  Angle (radians) when it orients itself, scaled by Stroke_Width.
+      procedure Draw_Marker
+        (Marker       : Node_Id;
+         CTM          : Matrix;
+         X, Y, Angle  : Real;
+         Start        : Boolean;
+         Stroke_Width : Real)
+      is
+         S        : constant Styles.Style := Tree_Style (Marker);
+         MW       : constant Real := Styles.Resolve (Length_Of (Marker, "markerWidth", (3.0, Styles.User)), VP_W,
+                                                     S.Font_Size);
+         MH       : constant Real := Styles.Resolve (Length_Of (Marker, "markerHeight", (3.0, Styles.User)), VP_H,
+                                                     S.Font_Size);
+         VB       : constant View_Box := Parse_View_Box (Get (Marker, "viewBox"));
+         Orient   : Orientation := Orient_Angle;
+         Rotation : Real := 0.0;
+         M        : Matrix;
+         CW, CH   : Real;
+      begin
+         if abs MW < 1.0E-9 or else abs MH < 1.0E-9 or else VB.Empty then
+            return;
+         end if;
+         declare
+            Text : constant String := Ada.Strings.Fixed.Trim (Get (Marker, "orient"), Ada.Strings.Both);
+            Pos  : Natural := Text'First;
+            V    : Real;
+            Ok   : Boolean;
+         begin
+            if Text = "auto" then
+               Orient := Orient_Auto;
+            elsif Text = "auto-start-reverse" then
+               Orient := Orient_Auto_Reverse;
+            elsif Text'Length > 0 then
+               Read_Number (Text, Pos, V, Ok);
+               if Ok then
+                  declare
+                     Unit : constant String := Text (Pos .. Text'Last);
+                  begin
+                     if Unit = "" or else Unit = "deg" then
+                        Rotation := V * Ada.Numerics.Pi / 180.0;
+                     elsif Unit = "grad" then
+                        Rotation := V * Ada.Numerics.Pi / 200.0;
+                     elsif Unit = "rad" then
+                        Rotation := V;
+                     elsif Unit = "turn" then
+                        Rotation := V * 2.0 * Ada.Numerics.Pi;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
+         case Orient is
+            when Orient_Angle => null;
+            when Orient_Auto => Rotation := Angle;
+            when Orient_Auto_Reverse => Rotation := (if Start then Angle + Ada.Numerics.Pi else Angle);
+         end case;
+         M := CTM * Translation (X, Y) * (Cos (Rotation), Sin (Rotation), -Sin (Rotation), Cos (Rotation), 0.0, 0.0);
+         if Get (Marker, "markerUnits") /= "userSpaceOnUse" then
+            M := M * Scaling (Stroke_Width, Stroke_Width);
+         end if;
+         if VB.Valid then
+            declare
+               Fit : constant Matrix :=
+                 Fit_Box (VB, 0.0, 0.0, MW, MH, Parse_Aspect (Get (Marker, "preserveAspectRatio")));
+            begin
+               --  The fit's scale alone: librsvg leaves out its alignment.
+               M := M * Scaling (Fit.A, Fit.D);
+            end;
+            CW := VB.W;
+            CH := VB.H;
+         else
+            CW := MW;
+            CH := MH;
+         end if;
+         declare
+            Saved_W : constant Real := VP_W;
+            Saved_H : constant Real := VP_H;
+
+            procedure Children is
+               C : Node_Id := XML.First_Child (Doc, Marker);
+            begin
+               while C /= No_Node loop
+                  Draw_Node (C, M, S);
+                  C := XML.Next_Sibling (Doc, C);
+               end loop;
+            end Children;
+
+            procedure Clipped is
+            begin
+               if S.Overflow = Styles.Overflow_Visible then
+                  Children;
+                  return;
+               end if;
+               --  Each clip is a layer the size of the canvas: a path of
+               --  many vertices spends the work budget, and past it its
+               --  markers are left out.
+               if Filter_Work < Pixels then
+                  return;
+               end if;
+               Filter_Work := Filter_Work - Pixels;
+               if VB.Valid then
+                  With_Clip_Rectangle (M, VB.X, VB.Y, VB.W, VB.H, Children'Access);
+               else
+                  With_Clip_Rectangle (M, 0.0, 0.0, MW, MH, Children'Access);
+               end if;
+            end Clipped;
+         begin
+            VP_W := CW;
+            VP_H := CH;
+            M := M * Translation (-Horizontal (Marker, "refX"), -Vertical (Marker, "refY"));
+            Active.Replace_Element (Positive (Marker), True);
+            Effects (Marker, S, M, Clipped'Access);
+            Active.Replace_Element (Positive (Marker), False);
+            VP_W := Saved_W;
+            VP_H := Saved_H;
+         exception
+            when others =>
+               Active.Replace_Element (Positive (Marker), False);
+               VP_W := Saved_W;
+               VP_H := Saved_H;
+               raise;
+         end;
+      end Draw_Marker;
+
+      --  The markers of a path, placed as librsvg places them: the path cut
+      --  into segments (an arc one segment, a lone move a point), a start
+      --  marker where each subpath begins, a middle one at every vertex
+      --  after, an end one at the last; turned along the bisector of the
+      --  directions in and out.
+      procedure Draw_Markers (S : Styles.Style; CTM : Matrix; P : Path) is
+         type Piece is record
+            Point : Boolean := False;
+            X1, Y1, X2, Y2, X3, Y3, X4, Y4 : Real := 0.0;
+         end record;
+         package Piece_Vectors is new Ada.Containers.Vectors (Positive, Piece);
+         Pieces   : Piece_Vectors.Vector;
+         --  The path's commands, an arc one, and whether each closes.
+         Closes   : Flag_Vectors.Vector;
+         Width    : constant Real := Styles.Resolve (S.Stroke_Width, Diagonal, S.Font_Size);
+         Starts   : constant Node_Id := Lookup_Element (US (S.Marker_Start), "marker");
+         Middles  : constant Node_Id := Lookup_Element (US (S.Marker_Mid), "marker");
+         Ends     : constant Node_Id := Lookup_Element (US (S.Marker_End), "marker");
+
+         function Same (X1, Y1, X2, Y2 : Real) return Boolean is
+           (abs (X1 - X2) < 1.0 / 256.0 and then abs (Y1 - Y2) < 1.0 / 256.0);
+
+         --  The directions in and out of a piece, when it has any.
+         procedure Directions (C : Piece; Found : out Boolean; V1X, V1Y, V2X, V2Y : out Real) is
+            C12 : constant Boolean := Same (C.X1, C.Y1, C.X2, C.Y2);
+            C13 : constant Boolean := Same (C.X1, C.Y1, C.X3, C.Y3);
+            C14 : constant Boolean := Same (C.X1, C.Y1, C.X4, C.Y4);
+            C23 : constant Boolean := Same (C.X2, C.Y2, C.X3, C.Y3);
+            C24 : constant Boolean := Same (C.X2, C.Y2, C.X4, C.Y4);
+            C34 : constant Boolean := Same (C.X3, C.Y3, C.X4, C.Y4);
+         begin
+            Found := not C.Point and then not (C12 and then C13 and then C14);
+            V1X := 0.0;
+            V1Y := 0.0;
+            V2X := 0.0;
+            V2Y := 0.0;
+            if not Found then
+               return;
+            elsif C12 and then C13 then
+               V1X := C.X4 - C.X1;
+               V1Y := C.Y4 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            elsif C12 and then C34 then
+               V1X := C.X4 - C.X1;
+               V1Y := C.Y4 - C.Y1;
+               V2X := V1X;
+               V2Y := V1Y;
+            elsif C23 and then C24 then
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X1;
+               V2Y := C.Y4 - C.Y1;
+            elsif C12 then
+               V1X := C.X3 - C.X1;
+               V1Y := C.Y3 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            elsif C34 then
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X2;
+               V2Y := C.Y4 - C.Y2;
+            else
+               V1X := C.X2 - C.X1;
+               V1Y := C.Y2 - C.Y1;
+               V2X := C.X4 - C.X3;
+               V2Y := C.Y4 - C.Y3;
+            end if;
+         end Directions;
+
+         function Normal (A : Real) return Real is
+            Two_Pi : constant Real := 2.0 * Ada.Numerics.Pi;
+            R      : constant Real := A - Two_Pi * Real'Truncation (A / Two_Pi);
+         begin
+            return (if abs R < 1.0E-12 then 0.0 elsif R < 0.0 then R + Two_Pi else R);
+         end Normal;
+
+         function Angle_Of (VX, VY : Real) return Real is
+           (if VX = 0.0 and then VY = 0.0 then 0.0 else Normal (Arctan (VY, VX)));
+
+         function Bisect (A, B : Real) return Real is
+            Half : constant Real := (B - A) * 0.5;
+         begin
+            return (if abs Half > Ada.Numerics.Pi / 2.0 then Normal (A + Half - Ada.Numerics.Pi)
+                    else Normal (A + Half));
+         end Bisect;
+
+         --  The direction into the piece at I, looking back.
+         procedure Incoming (I : Natural; Found : out Boolean; Angle : out Real) is
+            V1X, V1Y, V2X, V2Y : Real;
+         begin
+            Found := False;
+            Angle := 0.0;
+            for K in reverse 1 .. I loop
+               exit when Pieces (K).Point;
+               Directions (Pieces (K), Found, V1X, V1Y, V2X, V2Y);
+               if Found then
+                  Angle := Angle_Of (V2X, V2Y);
+                  return;
+               end if;
+            end loop;
+         end Incoming;
+
+         procedure Outgoing (I : Positive; Found : out Boolean; Angle : out Real) is
+            V1X, V1Y, V2X, V2Y : Real;
+         begin
+            Found := False;
+            Angle := 0.0;
+            for K in I .. Pieces.Last_Index loop
+               exit when Pieces (K).Point;
+               Directions (Pieces (K), Found, V1X, V1Y, V2X, V2Y);
+               if Found then
+                  Angle := Angle_Of (V1X, V1Y);
+                  return;
+               end if;
+            end loop;
+         end Outgoing;
+
+         procedure Emit (Marker : Node_Id; X, Y, Angle : Real; Start : Boolean := False) is
+         begin
+            if Marker /= No_Node and then not Active (Positive (Marker)) and then Visits > 0 then
+               Draw_Marker (Marker, CTM, X, Y, Angle, Start, Width);
+            end if;
+         end Emit;
+      begin
+         if (Starts = No_Node and then Middles = No_Node and then Ends = No_Node) or else abs Width < 1.0E-9 then
+            return;
+         end if;
+         declare
+            Cur, Last, Start : Point;
+            State : Natural := 0;  --  0 initial, 1 new subpath, 2 in one, 3 closed
+         begin
+            for Seg of P loop
+               Last := Cur;
+               case Seg.Kind is
+                  when Move =>
+                     Closes.Append (False);
+                     Cur := Seg.P3;
+                     Start := Cur;
+                     case State is
+                        when 0 | 2 => State := 1;
+                        when 1 =>
+                           Pieces.Append (Piece'(Point => True, X1 => Last.X, Y1 => Last.Y, others => <>));
+                        when others => State := 0;
+                     end case;
+                  when Line =>
+                     Closes.Append (False);
+                     Cur := Seg.P3;
+                     Pieces.Append (Piece'(False, Last.X, Last.Y, Cur.X, Cur.Y, Last.X, Last.Y, Cur.X, Cur.Y));
+                     State := 2;
+                  when Cubic =>
+                     Cur := Seg.P3;
+                     if Seg.Arc_Part and then not Pieces.Is_Empty then
+                        declare
+                           Prior : Piece renames Pieces.Reference (Pieces.Last_Index);
+                        begin
+                           Prior.X3 := Seg.P2.X;
+                           Prior.Y3 := Seg.P2.Y;
+                           Prior.X4 := Cur.X;
+                           Prior.Y4 := Cur.Y;
+                        end;
+                     else
+                        Closes.Append (False);
+                        Pieces.Append
+                          (Piece'(False, Last.X, Last.Y, Seg.P1.X, Seg.P1.Y, Seg.P2.X, Seg.P2.Y, Cur.X, Cur.Y));
+                     end if;
+                     State := 2;
+                  when Close =>
+                     Closes.Append (True);
+                     Cur := Start;
+                     Pieces.Append (Piece'(False, Last.X, Last.Y, Cur.X, Cur.Y, Last.X, Last.Y, Cur.X, Cur.Y));
+                     State := 3;
+               end case;
+            end loop;
+            if State = 1 then
+               Pieces.Append (Piece'(Point => True, X1 => Cur.X, Y1 => Cur.Y, others => <>));
+            end if;
+         end;
+         declare
+            In_Subpath : Boolean := False;
+            Found_In, Found_Out : Boolean;
+            A_In, A_Out : Real;
+         begin
+            for I in 1 .. Pieces.Last_Index loop
+               declare
+                  C : constant Piece := Pieces (I);
+               begin
+                  if C.Point then
+                     if In_Subpath then
+                        Incoming (I - 1, Found_In, A_In);
+                        Emit (Ends, Pieces (I - 1).X4, Pieces (I - 1).Y4, A_In);
+                     end if;
+                     Emit (Middles, C.X1, C.Y1, 0.0);
+                     In_Subpath := False;
+                  elsif not In_Subpath then
+                     Outgoing (I, Found_Out, A_Out);
+                     Emit (Starts, C.X1, C.Y1, A_Out, Start => True);
+                     In_Subpath := True;
+                  else
+                     Incoming (I - 1, Found_In, A_In);
+                     Outgoing (I, Found_Out, A_Out);
+                     Emit (Middles, C.X1, C.Y1,
+                           (if Found_In and then Found_Out then Bisect (A_In, A_Out)
+                            elsif Found_In then A_In elsif Found_Out then A_Out else 0.0));
+                  end if;
+               end;
+            end loop;
+            if not Pieces.Is_Empty and then not Pieces.Last_Element.Point then
+               Incoming (Pieces.Last_Index, Found_In, A_In);
+               --  librsvg looks for a closing command just past as many
+               --  commands as there are pieces.
+               if Natural (Closes.Length) > Natural (Pieces.Length) and then Closes (Pieces.Last_Index + 1) then
+                  Outgoing (1, Found_Out, A_Out);
+                  A_In := Bisect (A_In, A_Out);
+               end if;
+               Emit (Ends, Pieces.Last_Element.X4, Pieces.Last_Element.Y4, A_In);
+            end if;
+         end;
+      end Draw_Markers;
+
       procedure Draw_Node (N : Node_Id; Parent_CTM : Matrix; Parent_Style : Styles.Style) is
       begin
          if XML.Is_Foreign (Doc, N) or else Visits = 0 or else Active (Positive (N)) then
@@ -1741,7 +2624,7 @@ package body Imagelib.Codecs.SVG.Drawing is
          declare
             Kind : constant String := Name (N);
          begin
-            if not (Kind in "g" | "a" | "svg" | "use" | "switch" | "image" or else Is_Shape (N)) then
+            if not (Kind in "g" | "a" | "svg" | "use" | "switch" | "image" | "text" or else Is_Shape (N)) then
                return;
             end if;
             Visits := Visits - 1;
@@ -1770,9 +2653,22 @@ package body Imagelib.Codecs.SVG.Drawing is
                   end loop;
                end First_Passing;
 
+               procedure Text_Content is
+               begin
+                  Draw_Text (N, S, CTM);
+               end Text_Content;
+
                procedure Shape is
                begin
                   Draw_Shape (N, S, CTM);
+                  if S.Visible and then Kind in "path" | "line" | "polyline" | "polygon" then
+                     declare
+                        P : Path;
+                     begin
+                        Build_Path (N, P);
+                        Draw_Markers (S, CTM, P);
+                     end;
+                  end if;
                end Shape;
 
                procedure Picture is
@@ -1875,6 +2771,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                   Effects (N, S, CTM, First_Passing'Access);
                elsif Kind = "image" then
                   Effects (N, S, CTM, Picture'Access);
+               elsif Kind = "text" then
+                  Effects (N, S, CTM, Text_Content'Access);
                elsif Kind = "g" or else Kind = "a" then
                   Effects (N, S, CTM, Children'Access);
                else

@@ -12,6 +12,12 @@ show it (gdk-pixbuf's plain loader did not). `Orient => False` gives the
 pixels as stored; `Extent` reports the size `Decode` will give, so with the
 same `Orient`.
 
+SVG covers what icon themes draw with, filters, patterns, markers and text
+included (see `src/imagelib-codecs-svg.ads`). Text is drawn from TrueType
+outlines read through [textrender](../textrender), in fonts found by scanning
+the usual font directories once per process (no fontconfig); without an
+installed font, text is left out.
+
 ```ada
 Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);
 ```

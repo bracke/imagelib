@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feOffset (whole and fractional, cut to the region), feFlood with a
+       subregion and flood-opacity, and a filter region in user space. -->
+  <filter id="o"><feOffset dx="3" dy="-2.5"/></filter>
+  <filter id="f" filterUnits="userSpaceOnUse" x="24" y="0" width="24" height="24">
+    <feFlood flood-color="#36c" flood-opacity="0.6" x="26.5" y="3.25" width="12" height="15"/>
+    <feComposite in="SourceGraphic" operator="over"/>
+  </filter>
+  <rect x="4" y="8" width="14" height="14" fill="#c60" filter="url(#o)"/>
+  <circle cx="36" cy="12" r="7" fill="#e33" filter="url(#f)"/>
+  <rect x="6" y="28" width="36" height="14" rx="3" fill="#393" style="filter:url(#o)"/>
+</svg>

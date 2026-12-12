@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+  <!-- feBlend's modes over a flood: normal, multiply, screen, darken,
+       lighten, and a few of the others. -->
+  <defs>
+    <linearGradient id="g"><stop offset="0" stop-color="#f80"/><stop offset="1" stop-color="#08f" stop-opacity="0.6"/></linearGradient>
+    <filter id="normal"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="normal"/></filter>
+    <filter id="multiply"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="multiply"/></filter>
+    <filter id="screen"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="screen"/></filter>
+    <filter id="darken"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="darken"/></filter>
+    <filter id="lighten"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="lighten"/></filter>
+    <filter id="overlay"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="overlay"/></filter>
+    <filter id="difference"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="difference"/></filter>
+    <filter id="hue"><feFlood flood-color="#7a4" flood-opacity="0.7" result="f"/><feBlend in="SourceGraphic" in2="f" mode="hue"/></filter>
+  </defs>
+  <rect x="2" y="2" width="20" height="9" fill="url(#g)" filter="url(#normal)"/>
+  <rect x="26" y="2" width="20" height="9" fill="url(#g)" filter="url(#multiply)"/>
+  <rect x="2" y="14" width="20" height="9" fill="url(#g)" filter="url(#screen)"/>
+  <rect x="26" y="14" width="20" height="9" fill="url(#g)" filter="url(#darken)"/>
+  <rect x="2" y="26" width="20" height="9" fill="url(#g)" filter="url(#lighten)"/>
+  <rect x="26" y="26" width="20" height="9" fill="url(#g)" filter="url(#overlay)"/>
+  <rect x="2" y="38" width="20" height="8" fill="url(#g)" filter="url(#difference)"/>
+  <rect x="26" y="38" width="20" height="8" fill="url(#g)" filter="url(#hue)"/>
+</svg>

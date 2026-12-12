@@ -206,7 +206,10 @@ package body Imagelib_Suite.SVG is
       new String'("aspect-xminymax-slice.svg"), new String'("aspect-xmidymid-slice.svg"),
       new String'("aspect-none.svg"), new String'("clip.svg"), new String'("mask.svg"), new String'("opacity.svg"),
       new String'("css.svg"), new String'("entities.svg"), new String'("symbol.svg"), new String'("transforms.svg"),
-      new String'("switch.svg"), new String'("filter.svg")];
+      new String'("switch.svg"), new String'("filter.svg"), new String'("filter-blur.svg"),
+      new String'("filter-offset.svg"), new String'("filter-composite.svg"), new String'("filter-blend.svg"),
+      new String'("filter-merge.svg"), new String'("filter-transfer.svg"), new String'("filter-morphology.svg"),
+      new String'("filter-tile.svg"), new String'("filter-units.svg"), new String'("filter-convolve.svg")];
 
    procedure Test_Real_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
@@ -332,6 +335,45 @@ package body Imagelib_Suite.SVG is
       begin
          S.Assert_Outcome (Bytes (To_String (Uses)), Imagelib.Decoded, "a billion uses");
          Assert (Ada.Calendar.Clock - Start < 10.0, "a billion uses are cut short");
+      end;
+
+      --  Filters asking for the unbounded: a huge region, deviation, radius
+      --  and kernel; then thousands of blurs, and thousands of results kept.
+      declare
+         use type Ada.Calendar.Time;
+         Blurs   : Unbounded_String;
+         Results : Unbounded_String;
+         Kernel  : Unbounded_String;
+         Huge    : Unbounded_String;
+         type Documents is array (Positive range <>) of Unbounded_String;
+      begin
+         for I in 1 .. 400 loop
+            Append (Kernel, " 1");
+         end loop;
+         Append (Blurs, Head & "<filter id='f'>");
+         Append (Results, Head & "<filter id='f'>");
+         for I in 1 .. 5_000 loop
+            Append (Blurs, "<feGaussianBlur stdDeviation='30'/>");
+            Append (Results, "<feFlood result='r" & Image (I) & "'/>");
+         end loop;
+         Append (Blurs, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         Append (Results, "</filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         Huge := To_Unbounded_String
+           (Head & "<filter id='f' x='-1e9' y='-1e9' width='3e9' height='3e9'>"
+            & "<feGaussianBlur stdDeviation='1e9'/><feMorphology radius='1e9'/>"
+            & "<feConvolveMatrix order='20' kernelMatrix='" & To_String (Kernel) & "'/>"
+            & "<feOffset dx='1e30' dy='-1e30'/></filter><rect width='30' height='30' filter='url(#f)'/></svg>");
+         for Document of Documents'[Huge, Blurs, Results] loop
+            declare
+               Start  : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+               Img    : Imagelib.Image;
+               Status : Imagelib.Outcome;
+            begin
+               Imagelib.Decode (Bytes (To_String (Document)), Img, Status, Max_Side => 1024);
+               Assert (Status = Imagelib.Decoded, "a filter bomb is drawn, got " & Status'Image);
+               Assert (Ada.Calendar.Clock - Start < 10.0, "a filter bomb is cut short");
+            end;
+         end loop;
       end;
 
       --  Nesting deeper than the parser allows.

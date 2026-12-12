@@ -61,7 +61,9 @@ package body Imagelib.Codecs.SVG.Styles is
         Filter       => Null_Unbounded_String,
         Stop_Color   => (Kind => Solid, Value => Black, others => <>),
         Stop_Opacity => 1.0,
-        Overflow     => Overflow_Initial);
+        Overflow     => Overflow_Initial,
+        Flood_Color  => (Kind => Solid, Value => Black, others => <>),
+        Flood_Opacity => 1.0);
 
    function Hex_Digit (C : Character) return Integer is
      (case C is
@@ -626,6 +628,127 @@ package body Imagelib.Codecs.SVG.Styles is
          elsif Lower'Length > 4 and then Lower (Lower'First .. Lower'First + 3) = "url(" then
             S.Filter := To_Unbounded_String (URL_Reference (V));
          end if;
+      elsif Name = "flood-color" then
+         if Inherit then
+            S.Flood_Color := Parent.Flood_Color;
+         elsif Lower = "currentcolor" then
+            S.Flood_Color := (Kind => Current_Color, others => <>);
+         else
+            Parse_Color (V, C, Ok);
+            if Ok then
+               S.Flood_Color := (Kind => Solid, Value => C, others => <>);
+            end if;
+         end if;
+      elsif Name = "flood-opacity" then
+         if Inherit then
+            S.Flood_Opacity := Parent.Flood_Opacity;
+         else
+            Parse_Opacity (V, S.Flood_Opacity);
+         end if;
+      elsif Name = "color-interpolation-filters" then
+         if Inherit then
+            S.Filter_Space := Parent.Filter_Space;
+         elsif Lower = "auto" then
+            S.Filter_Space := Interpolation_Auto;
+         elsif Lower = "srgb" then
+            S.Filter_Space := Interpolation_SRGB;
+         elsif Lower = "linearrgb" then
+            S.Filter_Space := Interpolation_Linear;
+         end if;
+      elsif Name in "marker-start" | "marker-mid" | "marker-end" | "marker" then
+         declare
+            Target : Unbounded_String;
+            Valid  : Boolean := True;
+         begin
+            if Lower = "none" then
+               Target := Null_Unbounded_String;
+            elsif Lower'Length > 4 and then Lower (Lower'First .. Lower'First + 3) = "url(" then
+               Target := To_Unbounded_String (URL_Reference (V));
+            elsif not Inherit then
+               Valid := False;
+            end if;
+            if Valid then
+               if Name in "marker-start" | "marker" then
+                  S.Marker_Start := (if Inherit then Parent.Marker_Start else Target);
+               end if;
+               if Name in "marker-mid" | "marker" then
+                  S.Marker_Mid := (if Inherit then Parent.Marker_Mid else Target);
+               end if;
+               if Name in "marker-end" | "marker" then
+                  S.Marker_End := (if Inherit then Parent.Marker_End else Target);
+               end if;
+            end if;
+         end;
+      elsif Name = "font-family" then
+         if Inherit then
+            S.Font_Family := Parent.Font_Family;
+         elsif V'Length > 0 then
+            S.Font_Family := To_Unbounded_String (V);
+         end if;
+      elsif Name = "font-weight" then
+         if Inherit then
+            S.Font_Weight := Parent.Font_Weight;
+         elsif Lower = "normal" then
+            S.Font_Weight := 400;
+         elsif Lower = "bold" then
+            S.Font_Weight := 700;
+         elsif Lower = "bolder" then
+            S.Font_Weight := (if Parent.Font_Weight < 350 then 400 elsif Parent.Font_Weight < 550 then 700
+                              else 900);
+         elsif Lower = "lighter" then
+            S.Font_Weight := (if Parent.Font_Weight < 550 then 100 elsif Parent.Font_Weight < 750 then 400
+                              else 700);
+         else
+            declare
+               W   : Real;
+               Pos : Natural := V'First;
+            begin
+               Read_Number (V, Pos, W, Ok);
+               if Ok and then Pos > V'Last and then W >= 1.0 and then W <= 1000.0 then
+                  S.Font_Weight := Positive (W);
+               end if;
+            end;
+         end if;
+      elsif Name = "font-style" then
+         if Inherit then
+            S.Font_Style := Parent.Font_Style;
+         elsif Lower = "normal" then
+            S.Font_Style := Upright;
+         elsif Lower = "italic" then
+            S.Font_Style := Italic;
+         elsif Lower = "oblique" then
+            S.Font_Style := Oblique;
+         end if;
+      elsif Name = "text-anchor" then
+         if Inherit then
+            S.Text_Anchor := Parent.Text_Anchor;
+         elsif Lower = "start" then
+            S.Text_Anchor := Anchor_Start;
+         elsif Lower = "middle" then
+            S.Text_Anchor := Anchor_Middle;
+         elsif Lower = "end" then
+            S.Text_Anchor := Anchor_End;
+         end if;
+      elsif Name = "letter-spacing" or else Name = "word-spacing" then
+         declare
+            Spacing : Length := (if Name = "letter-spacing" then S.Letter_Spacing else S.Word_Spacing);
+         begin
+            if Inherit then
+               Spacing := (if Name = "letter-spacing" then Parent.Letter_Spacing else Parent.Word_Spacing);
+            elsif Lower = "normal" then
+               Spacing := (0.0, User);
+            else
+               Parse_Length (V, L, Ok);
+               if Ok and then L.Unit /= Percent then
+                  Spacing := L;
+               end if;
+            end if;
+            if Name = "letter-spacing" then
+               S.Letter_Spacing := Spacing;
+            else
+               S.Word_Spacing := Spacing;
+            end if;
+         end;
       elsif Name = "font-size" then
          if Inherit then
             S.Font_Size := Parent.Font_Size;
@@ -662,6 +785,10 @@ package body Imagelib.Codecs.SVG.Styles is
       or else Name = "stroke-miterlimit" or else Name = "stroke-linecap" or else Name = "stroke-linejoin"
       or else Name = "color" or else Name = "stop-color" or else Name = "visibility" or else Name = "display"
       or else Name = "overflow" or else Name = "clip-path" or else Name = "mask" or else Name = "font-size"
-      or else Name = "filter");
+      or else Name = "filter" or else Name = "flood-color" or else Name = "flood-opacity"
+      or else Name = "color-interpolation-filters" or else Name = "marker-start" or else Name = "marker-mid"
+      or else Name = "marker-end" or else Name = "font-family" or else Name = "font-weight"
+      or else Name = "font-style" or else Name = "text-anchor" or else Name = "letter-spacing"
+      or else Name = "word-spacing");
 
 end Imagelib.Codecs.SVG.Styles;

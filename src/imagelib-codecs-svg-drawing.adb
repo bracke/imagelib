@@ -7,6 +7,7 @@ with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
 
 with Imagelib.Codecs.SVG.CSS;
+with Imagelib.Codecs.SVG.Filters;
 with Imagelib.Codecs.SVG.Geometry;
 with Imagelib.Codecs.SVG.Images;
 with Imagelib.Codecs.SVG.Raster;
@@ -44,113 +45,6 @@ package body Imagelib.Codecs.SVG.Drawing is
    ---------------------------------------------------------------------------
    --  Viewports
    ---------------------------------------------------------------------------
-
-   type View_Box is record
-      X, Y, W, H : Real := 0.0;
-      --  Four numbers, width and height positive.
-      Valid      : Boolean := False;
-      --  A zero width or height: nothing is drawn.
-      Empty      : Boolean := False;
-   end record;
-
-   type Align is (Align_Min, Align_Mid, Align_Max);
-
-   type Aspect is record
-      None  : Boolean := False;
-      X, Y  : Align := Align_Mid;
-      Slice : Boolean := False;
-   end record;
-
-   function Parse_View_Box (Text : String) return View_Box is
-      Pos    : Natural := Text'First;
-      Values : array (1 .. 4) of Real;
-      Ok     : Boolean;
-   begin
-      if Text'Length = 0 then
-         return (others => <>);
-      end if;
-      for I in Values'Range loop
-         Skip_Separator (Text, Pos);
-         Read_Number (Text, Pos, Values (I), Ok);
-         if not Ok then
-            return (others => <>);
-         end if;
-      end loop;
-      if Values (3) = 0.0 or else Values (4) = 0.0 then
-         return (Empty => True, others => <>);
-      elsif Values (3) < 0.0 or else Values (4) < 0.0 then
-         return (others => <>);
-      end if;
-      return (Values (1), Values (2), Values (3), Values (4), True, False);
-   end Parse_View_Box;
-
-   function Parse_Aspect (Text : String) return Aspect is
-      T      : constant String := Styles.Trim (Text);
-      Result : Aspect;
-      Pos    : Natural := T'First;
-
-      function Word return String is
-         Start : Natural;
-      begin
-         while Pos <= T'Last and then T (Pos) = ' ' loop
-            Pos := Pos + 1;
-         end loop;
-         Start := Pos;
-         while Pos <= T'Last and then T (Pos) /= ' ' loop
-            Pos := Pos + 1;
-         end loop;
-         return T (Start .. Pos - 1);
-      end Word;
-
-      function Axis (S : String) return Align is
-        (if S = "Min" then Align_Min elsif S = "Max" then Align_Max else Align_Mid);
-   begin
-      declare
-         First : constant String := Word;
-         Align_Word : constant String := (if First = "defer" then Word else First);
-         Mode : constant String := Word;
-      begin
-         if Align_Word = "none" then
-            Result.None := True;
-         elsif Align_Word'Length = 8 and then Align_Word (Align_Word'First) = 'x'
-           and then Align_Word (Align_Word'First + 4) = 'Y'
-         then
-            Result.X := Axis (Align_Word (Align_Word'First + 1 .. Align_Word'First + 3));
-            Result.Y := Axis (Align_Word (Align_Word'First + 5 .. Align_Word'First + 7));
-         end if;
-         Result.Slice := Mode = "slice";
-      end;
-      return Result;
-   end Parse_Aspect;
-
-   --  The map fitting a viewBox into the viewport X, Y, W, H.
-   function Fit_Box (VB : View_Box; X, Y, W, H : Real; A : Aspect) return Matrix is
-      SX : Real := W / VB.W;
-      SY : Real := H / VB.H;
-   begin
-      if not A.None then
-         SX := (if A.Slice then Real'Max (SX, SY) else Real'Min (SX, SY));
-         SY := SX;
-      end if;
-      declare
-         TX : Real := X - VB.X * SX;
-         TY : Real := Y - VB.Y * SY;
-      begin
-         if not A.None then
-            case A.X is
-               when Align_Min => null;
-               when Align_Mid => TX := TX + (W - VB.W * SX) / 2.0;
-               when Align_Max => TX := TX + (W - VB.W * SX);
-            end case;
-            case A.Y is
-               when Align_Min => null;
-               when Align_Mid => TY := TY + (H - VB.H * SY) / 2.0;
-               when Align_Max => TY := TY + (H - VB.H * SY);
-            end case;
-         end if;
-         return (SX, 0.0, 0.0, SY, TX, TY);
-      end;
-   end Fit_Box;
 
    --  A root size attribute in user units, when it is absolute.
    function Absolute (Doc : XML.Document; N : Node_Id; Name : String; Value : out Real) return Boolean is
@@ -455,6 +349,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       Visits     : Natural := Max_Visits;
       Segments   : Natural := Max_Segments;
       Use_Depth  : Natural := 0;
+      Filter_Work : Natural := Filters.Max_Work;
       VP_W, VP_H : Real := 100.0;
       Language   : constant String := User_Language;
 
@@ -1330,172 +1225,92 @@ package body Imagelib.Codecs.SVG.Drawing is
             Active.Replace_Element (Positive (Mask_Node), False);
             Target := Saved_Target;
             Clip := Saved_Clip;
-            --  Luminance from premultiplied colour, with librsvg's weights.
+            --  Luminance from premultiplied colour held in bytes, with
+            --  librsvg's weights and its rounding down.
             for I in 0 .. Pixels - 1 loop
-               Into (I) := Float'Min (1.0, (Layer.Data (4 * I) * 14_042.0 + Layer.Data (4 * I + 1) * 47_219.0
-                                             + Layer.Data (4 * I + 2) * 4_750.0) / 65_536.0);
+               declare
+                  function Level (V : Float) return Long_Long_Integer is
+                    (Long_Long_Integer (Float'Floor (Float'Max (0.0, Float'Min (1.0, V)) * 255.0 + 0.5)));
+                  Sum : constant Long_Long_Integer :=
+                    (Level (Layer.Data (4 * I)) * 14_042 + Level (Layer.Data (4 * I + 1)) * 47_240
+                     + Level (Layer.Data (4 * I + 2)) * 4_769) * 255 / 2 ** 24;
+               begin
+                  Into (I) := Float (Long_Long_Integer'Min (255, Sum)) / 255.0;
+               end;
             end loop;
          end;
       end Render_Mask;
 
-      type Color_Matrix is array (0 .. 3, 0 .. 4) of Real;
-
-      Identity_Colors : constant Color_Matrix :=
-        [0 => [1.0, 0.0, 0.0, 0.0, 0.0], 1 => [0.0, 1.0, 0.0, 0.0, 0.0],
-         2 => [0.0, 0.0, 1.0, 0.0, 0.0], 3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
-
-      --  A filter of colour matrices alone, folded into one: the filters
-      --  icons use to recolour a mask. Anything else is not drawn (False),
-      --  and the element is drawn unfiltered.
-      procedure Simple_Filter (F : Node_Id; Result : out Color_Matrix; Linear : out Boolean; Ok : out Boolean) is
-         C     : Node_Id := XML.First_Child (Doc, F);
-         First : Boolean := True;
-         Last_Result : Ada.Strings.Unbounded.Unbounded_String;
+      --  An element's bounding box as cairo's path extents give it to
+      --  librsvg: its content's extents in device space, mapped back to its
+      --  user space and boxed again (a rotated box comes back larger).
+      function Cairo_Bounds (N : Node_Id; CTM : Matrix) return Rectangle is
+         Device  : constant Rectangle := Content_Bounds (N, CTM, 0);
+         Inverse : Matrix;
+         Ok      : Boolean;
+         Result  : Rectangle := Empty_Rectangle;
       begin
-         Result := Identity_Colors;
-         Ok := False;
-         Linear := Get (F, "color-interpolation-filters") /= "sRGB";
-         while C /= No_Node loop
-            if not Is_SVG (C, "feColorMatrix") then
+         Invert (CTM, Inverse, Ok);
+         if not Ok or else Is_Empty (Device) then
+            return Content_Bounds (N, Identity, 0);
+         end if;
+         Include (Result, Apply (Inverse, (Device.X0, Device.Y0)));
+         Include (Result, Apply (Inverse, (Device.X1, Device.Y0)));
+         Include (Result, Apply (Inverse, (Device.X0, Device.Y1)));
+         Include (Result, Apply (Inverse, (Device.X1, Device.Y1)));
+         return Result;
+      end Cairo_Bounds;
+
+      --  Draw an element into a layer of its own (feImage): user space M,
+      --  its style inherited from Parent's.
+      procedure Draw_Element (N : Node_Id; Parent : Node_Id; M : Matrix; Into : Raster.Float_Array_Access) is
+         Saved_Target : constant Raster.Float_Array_Access := Target;
+         Saved_Clip   : constant Raster.Float_Array_Access := Clip;
+      begin
+         Target := Into;
+         Clip := null;
+         Draw_Node (N, M, Tree_Style (Parent));
+         Target := Saved_Target;
+         Clip := Saved_Clip;
+      exception
+         when others =>
+            Target := Saved_Target;
+            Clip := Saved_Clip;
+            raise;
+      end Draw_Element;
+
+      --  Run an element's filter over its layer.
+      procedure Run_Filter
+        (Filter_Node : Node_Id; S : Styles.Style; CTM : Matrix; Box : Rectangle; Layer : in out Raster.Float_Array)
+      is
+         --  FillPaint and StrokePaint: the paint over the whole canvas.
+         procedure Paint_Layer (Fill : Boolean; Into : Raster.Float_Array_Access) is
+            Src : Paint_Source;
+            Ok  : Boolean;
+         begin
+            if Fill then
+               Resolve_Paint (S.Fill, S, S.Fill_Opacity, CTM, Box, Src, Ok);
+            else
+               Resolve_Paint (S.Stroke, S, S.Stroke_Opacity, CTM, Box, Src, Ok);
+            end if;
+            if not Ok then
                return;
             end if;
-            declare
-               Input : constant String := Get (C, "in");
-               Kind  : constant String := (if Has (C, "type") then Get (C, "type") else "matrix");
-               Text  : constant String := Get (C, "values");
-               M     : Color_Matrix := Identity_Colors;
-               Pos   : Natural := Text'First;
-               Got   : Boolean;
-               V     : Real;
-            begin
-               if not (Input = "" or else (First and then Input = "SourceGraphic")
-                       or else (not First and then Input = US (Last_Result)))
-               then
-                  return;
-               end if;
-               if Has (C, "color-interpolation-filters") then
-                  Linear := Get (C, "color-interpolation-filters") /= "sRGB";
-               end if;
-               if Kind = "matrix" then
-                  if Text /= "" then
-                     for Row in 0 .. 3 loop
-                        for Col in 0 .. 4 loop
-                           Skip_Separator (Text, Pos);
-                           Read_Number (Text, Pos, M (Row, Col), Got);
-                           if not Got then
-                              return;
-                           end if;
-                        end loop;
-                     end loop;
-                  end if;
-               elsif Kind = "saturate" then
-                  Skip_Separator (Text, Pos);
-                  Read_Number (Text, Pos, V, Got);
-                  if not Got then
-                     V := 1.0;
-                  end if;
-                  M := [0 => [0.213 + 0.787 * V, 0.715 - 0.715 * V, 0.072 - 0.072 * V, 0.0, 0.0],
-                        1 => [0.213 - 0.213 * V, 0.715 + 0.285 * V, 0.072 - 0.072 * V, 0.0, 0.0],
-                        2 => [0.213 - 0.213 * V, 0.715 - 0.715 * V, 0.072 + 0.928 * V, 0.0, 0.0],
-                        3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
-               elsif Kind = "hueRotate" then
-                  Skip_Separator (Text, Pos);
-                  Read_Number (Text, Pos, V, Got);
-                  if not Got then
-                     V := 0.0;
-                  end if;
+            for Y in 0 .. H - 1 loop
+               for X in 0 .. W - 1 loop
                   declare
-                     A  : constant Real := V * Ada.Numerics.Pi / 180.0;
-                     CA : constant Real := Cos (A);
-                     SA : constant Real := Sin (A);
+                     K : constant Natural := 4 * (Y * W + X);
                   begin
-                     M := [0 => [0.213 + CA * 0.787 - SA * 0.213, 0.715 - CA * 0.715 - SA * 0.715,
-                                 0.072 - CA * 0.072 + SA * 0.928, 0.0, 0.0],
-                           1 => [0.213 - CA * 0.213 + SA * 0.143, 0.715 + CA * 0.285 + SA * 0.140,
-                                 0.072 - CA * 0.072 - SA * 0.283, 0.0, 0.0],
-                           2 => [0.213 - CA * 0.213 - SA * 0.787, 0.715 - CA * 0.715 + SA * 0.715,
-                                 0.072 + CA * 0.928 + SA * 0.072, 0.0, 0.0],
-                           3 => [0.0, 0.0, 0.0, 1.0, 0.0]];
+                     Sample (Src, Real (X) + 0.5, Real (Y) + 0.5, Into (K), Into (K + 1), Into (K + 2), Into (K + 3));
                   end;
-               elsif Kind = "luminanceToAlpha" then
-                  M := [0 => [0.0, 0.0, 0.0, 0.0, 0.0], 1 => [0.0, 0.0, 0.0, 0.0, 0.0],
-                        2 => [0.0, 0.0, 0.0, 0.0, 0.0], 3 => [0.2125, 0.7154, 0.0721, 0.0, 0.0]];
-               else
-                  return;
-               end if;
-               --  This matrix after those before it.
-               declare
-                  Product : Color_Matrix;
-               begin
-                  for Row in 0 .. 3 loop
-                     for Col in 0 .. 4 loop
-                        Product (Row, Col) := (if Col = 4 then M (Row, 4) else 0.0);
-                        for K in 0 .. 3 loop
-                           Product (Row, Col) := Product (Row, Col) + M (Row, K) * Result (K, Col);
-                        end loop;
-                     end loop;
-                  end loop;
-                  Result := Product;
-               end;
-               Last_Result := Ada.Strings.Unbounded.To_Unbounded_String (Get (C, "result"));
-               First := False;
-            end;
-            C := XML.Next_Sibling (Doc, C);
-         end loop;
-         --  A matrix that makes alpha from nothing would paint the whole
-         --  filter region; that region is not modelled, so it is refused.
-         Ok := not First and then Result (3, 4) = 0.0;
-      end Simple_Filter;
-
-      function To_Linear (V : Float) return Float is
-        (if V <= 0.040_45 then V / 12.92 else Float (((Real (V) + 0.055) / 1.055) ** 2.4));
-
-      function To_SRGB (V : Float) return Float is
-        (if V <= 0.003_130_8 then V * 12.92 else Float (1.055 * Real (V) ** (1.0 / 2.4) - 0.055));
-
-      --  Apply a colour matrix to a layer, on straight colour.
-      procedure Apply_Filter (Layer : in out Raster.Float_Array; M : Color_Matrix; Linear : Boolean) is
+               end loop;
+            end loop;
+         end Paint_Layer;
       begin
-         for I in 0 .. Pixels - 1 loop
-            declare
-               K : constant Natural := 4 * I;
-               A : constant Float := Layer (K + 3);
-            begin
-               if A > 0.0 then
-                  declare
-                     In_C  : array (0 .. 3) of Float :=
-                       [Layer (K) / A, Layer (K + 1) / A, Layer (K + 2) / A, A];
-                     Out_C : array (0 .. 3) of Float;
-                  begin
-                     if Linear then
-                        for C in 0 .. 2 loop
-                           In_C (C) := To_Linear (Float'Min (1.0, In_C (C)));
-                        end loop;
-                     end if;
-                     for Row in 0 .. 3 loop
-                        declare
-                           V : Real := M (Row, 4);
-                        begin
-                           for Col in 0 .. 3 loop
-                              V := V + M (Row, Col) * Real (In_C (Col));
-                           end loop;
-                           Out_C (Row) := Float (Real'Max (0.0, Real'Min (1.0, V)));
-                        end;
-                     end loop;
-                     if Linear then
-                        for C in 0 .. 2 loop
-                           Out_C (C) := To_SRGB (Out_C (C));
-                        end loop;
-                     end if;
-                     for C in 0 .. 2 loop
-                        Layer (K + C) := Out_C (C) * Out_C (3);
-                     end loop;
-                     Layer (K + 3) := Out_C (3);
-                  end;
-               end if;
-            end;
-         end loop;
-      end Apply_Filter;
+         Filters.Apply
+           (Doc, Filter_Node, Layer, W, H, CTM, Box, VP_W, VP_H, Bounds, Filter_Work, Tree_Style'Access,
+            Lookup'Access, Draw_Element'Access, Paint_Layer'Access);
+      end Run_Filter;
 
       --  Draw an element's content (Content) with its filter (colour
       --  matrices only), opacity, clip path and mask: through a layer when
@@ -1510,15 +1325,10 @@ package body Imagelib.Codecs.SVG.Drawing is
          Mask_Node : constant Node_Id := Lookup_Element (US (S.Mask), "mask");
          Box       : Rectangle := Empty_Rectangle;
          Filter_Node : constant Node_Id := Lookup_Element (US (S.Filter), "filter");
-         Filter    : Color_Matrix;
-         Linear    : Boolean;
-         Filtered  : Boolean := False;
+         Filtered  : constant Boolean := Filter_Node /= No_Node;
       begin
          if S.Opacity <= 0.0 then
             return;
-         end if;
-         if Filter_Node /= No_Node then
-            Simple_Filter (Filter_Node, Filter, Linear, Filtered);
          end if;
          if Clip_Node /= No_Node or else Mask_Node /= No_Node then
             Box := Content_Bounds (N, Identity, 0);
@@ -1568,7 +1378,7 @@ package body Imagelib.Codecs.SVG.Drawing is
             Target := Saved_Target;
             Clip := Saved_Clip;
             if Filtered then
-               Apply_Filter (Layer.Data.all, Filter, Linear);
+               Run_Filter (Filter_Node, S, CTM, Cairo_Bounds (N, CTM), Layer.Data.all);
             end if;
             if Clip_Node /= No_Node or else Mask_Node /= No_Node or else Clip /= null then
                Raster.Allocate (Factor, Pixels);

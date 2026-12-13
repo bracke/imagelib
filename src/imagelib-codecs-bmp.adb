@@ -1,6 +1,7 @@
 with Interfaces;
 
 with Imagelib.Buffers;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.BMP is
 
@@ -447,9 +448,9 @@ package body Imagelib.Codecs.BMP is
    exception
       --  Every index above is checked against the data; this is for what a
       --  check missed, never to escape.
-      when others =>
+      when Error : others =>
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
    function Icon_Extent
@@ -530,9 +531,9 @@ package body Imagelib.Codecs.BMP is
       end;
    exception
       --  As Decode's.
-      when others =>
+      when Error : others =>
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode_Icon;
 
 end Imagelib.Codecs.BMP;

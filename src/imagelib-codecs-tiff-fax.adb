@@ -1,4 +1,5 @@
 with Ada.Unchecked_Deallocation;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.TIFF.Fax is
 
@@ -352,10 +353,11 @@ package body Imagelib.Codecs.TIFF.Fax is
       Free (Ref);
       Free (Cur);
    exception
-      when others =>
+      when Error : others =>
          Free (Ref);
          Free (Cur);
          Ok := False;
+         Imagelib.Failures.Reraise_Out_Of_Memory (Error);
    end Decompress;
 
 end Imagelib.Codecs.TIFF.Fax;

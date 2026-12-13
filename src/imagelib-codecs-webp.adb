@@ -3,6 +3,7 @@ with Imagelib.Codecs.WebP.Alpha;
 with Imagelib.Codecs.WebP.Buffers;
 with Imagelib.Codecs.WebP.Lossless;
 with Imagelib.Codecs.WebP.Lossy;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.WebP is
 
@@ -318,10 +319,10 @@ package body Imagelib.Codecs.WebP is
       when Unsupported_Data =>
          Result := (others => <>);
          Status := Unsupported;
-      when others =>
+      when Error : others =>
          --  Malformed_Data, and any check a hostile file trips.
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
 end Imagelib.Codecs.WebP;

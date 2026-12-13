@@ -558,7 +558,9 @@ package body Imagelib.Codecs.SVG.XML is
       end loop;
       Ok := Root_Done or else (Root_Only and then Root_Seen);
    exception
-      when Parse_Error | Constraint_Error | Storage_Error =>
+      --  Out of memory (Storage_Error) is not a parse failure: it goes on to
+      --  the decode's handler, as Out_Of_Memory.
+      when Parse_Error | Constraint_Error =>
          Doc := (others => <>);
          Ok := False;
    end Parse;

@@ -7,6 +7,7 @@ with Giflib.Results;
 with Giflib.Streams;
 
 with Imagelib.Buffers;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.GIF is
 
@@ -152,10 +153,10 @@ package body Imagelib.Codecs.GIF is
    exception
       --  giflib reports through its results; anything raised is a file it
       --  could not survive, which is a malformed one.
-      when others =>
+      when Error : others =>
          Free (Storage);
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
 end Imagelib.Codecs.GIF;

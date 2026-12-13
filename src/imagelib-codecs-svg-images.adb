@@ -1,5 +1,6 @@
 with Ada.Characters.Handling;
 with Ada.Unchecked_Deallocation;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.SVG.Images is
 
@@ -74,9 +75,10 @@ package body Imagelib.Codecs.SVG.Images is
          Free (Data);
          Ok := Status = Decoded and then Result.Width > 0 and then Result.Height > 0;
       exception
-         when others =>
+         when Error : others =>
             Free (Data);
             Result := (others => <>);
+            Imagelib.Failures.Reraise_Out_Of_Memory (Error);
             Ok := False;
       end;
    end Load;

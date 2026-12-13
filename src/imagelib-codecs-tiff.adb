@@ -7,6 +7,7 @@ with Imagelib.Codecs.JPEG;
 with Imagelib.Codecs.TIFF.Fax;
 with Imagelib.Codecs.TIFF.LZW;
 with Imagelib.Inflation;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.TIFF is
 
@@ -1100,10 +1101,10 @@ package body Imagelib.Codecs.TIFF is
       Status := Decoded;
    exception
       --  Nothing escapes: a failure anywhere is a malformed file.
-      when others =>
+      when Error : others =>
          Release;
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
          Turn   := 1;
    end Decode;
 

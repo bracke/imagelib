@@ -2,6 +2,7 @@ with Ada.Containers.Vectors;
 with Ada.Unchecked_Deallocation;
 
 with Imagelib.Codecs.SVG.Unicode;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.SVG.Fonts.Shaping is
 
@@ -1359,8 +1360,9 @@ package body Imagelib.Codecs.SVG.Fonts.Shaping is
       end;
       return Result;
    exception
-      when others =>
+      when Error : others =>
          Deallocate (Result);
+         Imagelib.Failures.Reraise_Out_Of_Memory (Error);
          return new Shaped_Array (1 .. 0);
    end Shape;
 

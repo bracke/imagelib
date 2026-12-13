@@ -78,7 +78,7 @@ package body Imagelib.Codecs.SVG is
       when Storage_Error =>
          Free (Text);
          Result := (others => <>);
-         Status := Over_Limit;
+         Status := Out_Of_Memory;
       when others =>
          Free (Text);
          Result := (others => <>);

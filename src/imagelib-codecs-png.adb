@@ -4,6 +4,7 @@ with Zlib;
 
 with Imagelib.Buffers;
 with Imagelib.Inflation;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.PNG is
 
@@ -543,11 +544,11 @@ package body Imagelib.Codecs.PNG is
    exception
       --  Every index above is checked against what the header and the chunk
       --  walk allow; this is for what a check missed, never to escape.
-      when others =>
+      when Error : others =>
          Imagelib.Buffers.Free (Raw);
          Imagelib.Buffers.Free (Stream);
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
 end Imagelib.Codecs.PNG;

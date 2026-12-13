@@ -3133,7 +3133,7 @@ package body Imagelib.Codecs.SVG.Drawing is
    exception
       when Storage_Error =>
          Result := (others => <>);
-         Status := Over_Limit;
+         Status := Out_Of_Memory;
    end Draw;
 
 end Imagelib.Codecs.SVG.Drawing;

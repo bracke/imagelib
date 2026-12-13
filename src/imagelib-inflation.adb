@@ -1,4 +1,5 @@
 with Interfaces;
+with Imagelib.Failures;
 
 package body Imagelib.Inflation is
 
@@ -511,9 +512,11 @@ package body Imagelib.Inflation is
       Zlib.Close (Filter);
       Ok := True;
    exception
-      --  zlib raises on corrupt data: that is a failed inflate.
-      when others =>
+      --  zlib raises on corrupt data: that is a failed inflate. Running out
+      --  of memory is not, and goes on to the decode's handler.
+      when Error : others =>
          Fail;
+         Imagelib.Failures.Reraise_Out_Of_Memory (Error);
    end Stream;
 
    ---------------------------------------------------------------------------
@@ -602,11 +605,12 @@ package body Imagelib.Inflation is
       end if;
       Imagelib.Buffers.Free (Store);
    exception
-      --  Out of memory, growing: no result.
-      when others =>
+      --  No result; out of memory goes on to the decode's handler.
+      when Error : others =>
          Imagelib.Buffers.Free (Store);
          Imagelib.Buffers.Free (Result);
          Ok := False;
+         Imagelib.Failures.Reraise_Out_Of_Memory (Error);
    end Inflate;
 
 begin

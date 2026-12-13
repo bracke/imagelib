@@ -44,6 +44,10 @@ package Imagelib is
       Malformed,
       --  The image is larger than Limits allow; refused before decoding.
       Over_Limit,
+      --  The decode ran out of memory (Storage_Error) part way. That says
+      --  nothing against the file: it may decode with more memory free, or
+      --  at a smaller Max_Side.
+      Out_Of_Memory,
       --  A file that could not be read (Decode_File only).
       Unreadable);
 

@@ -40,7 +40,10 @@ Imagelib.Decode_File ("icon.svg", Image, Status, Max_Side => 48);
 
 Every decode is bounded (`Imagelib.Limits`): an image declaring more pixels
 than allowed is refused from its header, before anything is allocated, and
-nothing raises on bad input -- the `Outcome` says what happened.
+nothing raises on bad input -- the `Outcome` says what happened. Running out
+of memory part way is `Out_Of_Memory`, not `Malformed`: it says nothing
+against the file, which may decode with more memory free or at a smaller
+`Max_Side`.
 
 - `alr build` builds the library; `alr test` builds and runs the suite in
   `tests/`.

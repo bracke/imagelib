@@ -1,6 +1,7 @@
 with Ada.Unchecked_Deallocation;
 
 with Imagelib.Codecs.SVG.Unicode;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.SVG.Bidi is
 
@@ -594,8 +595,9 @@ package body Imagelib.Codecs.SVG.Bidi is
       end loop;
       Release;
    exception
-      when others =>
+      when Error : others =>
          Release;
+         Imagelib.Failures.Reraise_Out_Of_Memory (Error);
          Levels := [others => Paragraph];
    end Resolve;
 

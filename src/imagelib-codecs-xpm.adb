@@ -5,6 +5,7 @@ with Ada.Strings.Unbounded;
 
 with Imagelib.Buffers;
 with Imagelib.Codecs.XPM.Colour_Names;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.XPM is
 
@@ -352,9 +353,9 @@ package body Imagelib.Codecs.XPM is
    exception
       --  Every index above is checked against the data; this is for what a
       --  check missed, never to escape.
-      when others =>
+      when Error : others =>
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
 end Imagelib.Codecs.XPM;

@@ -1,5 +1,6 @@
 with Imagelib.Codecs.BMP;
 with Imagelib.Codecs.PNG;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.ICO is
 
@@ -139,9 +140,9 @@ package body Imagelib.Codecs.ICO is
       end;
    exception
       --  As Extent's.
-      when others =>
+      when Error : others =>
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
 end Imagelib.Codecs.ICO;

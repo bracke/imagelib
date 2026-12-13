@@ -16,6 +16,7 @@ with Imagelib.Codecs.SVG;
 with Imagelib.Codecs.TIFF;
 with Imagelib.Codecs.WebP;
 with Imagelib.Codecs.XPM;
+with Imagelib.Failures;
 
 package body Imagelib is
 
@@ -426,11 +427,11 @@ package body Imagelib is
          end;
       end if;
    exception
-      --  A codec that raised has met input it did not expect: no image, and
-      --  no exception for the caller.
-      when others =>
+      --  A codec that raised has met input it did not expect, or memory ran
+      --  out: no image, and no exception for the caller.
+      when Error : others =>
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode;
 
    procedure Decode_File

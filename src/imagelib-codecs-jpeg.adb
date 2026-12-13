@@ -9,6 +9,7 @@ with Jpeglib.Results;
 with Jpeglib.Streams;
 
 with Imagelib.Buffers;
+with Imagelib.Failures;
 
 package body Imagelib.Codecs.JPEG is
 
@@ -210,12 +211,12 @@ package body Imagelib.Codecs.JPEG is
    exception
       --  jpeglib reports through its results; anything raised is a file it
       --  could not survive, which is a malformed one.
-      when others =>
+      when Error : others =>
          Jpeglib.Decoding.Finalize (Decoder);
          Free (Storage);
          Free (Pixels);
          Result := (others => <>);
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
          Turn   := 1;
    end Decode;
 
@@ -318,9 +319,9 @@ package body Imagelib.Codecs.JPEG is
       Status := Decoded;
    exception
       --  As Decode: anything raised is a stream jpeglib could not survive.
-      when others =>
+      when Error : others =>
          Release;
-         Status := Malformed;
+         Status := Imagelib.Failures.Outcome_Of (Error);
    end Decode_Embedded;
 
 end Imagelib.Codecs.JPEG;

@@ -45,6 +45,11 @@ of memory part way is `Out_Of_Memory`, not `Malformed`: it says nothing
 against the file, which may decode with more memory free or at a smaller
 `Max_Side`.
 
+`Imagelib.Encoding` writes, too: `To_PNG` (8-bit RGBA), and the icon
+containers an application ships, `To_ICO` (Windows) and `To_ICNS` (macOS),
+both holding PNGs -- so one SVG, drawn at each size, gives every icon a
+program needs.
+
 - `alr build` builds the library; `alr test` builds and runs the suite in
   `tests/`.
 - Test fixtures' expected pixels come from independent decoders (PIL, and

@@ -1,4 +1,5 @@
 with Imagelib_Suite.Core;
+with Imagelib_Suite.Encoding;
 with Imagelib_Suite.JPEG_GIF;
 with Imagelib_Suite.PNG;
 with Imagelib_Suite.Small_Formats;
@@ -18,6 +19,7 @@ package body Imagelib_Suite is
       Result.Add_Test (Imagelib_Suite.TIFF.Suite);
       Result.Add_Test (Imagelib_Suite.WebP.Suite);
       Result.Add_Test (Imagelib_Suite.SVG.Suite);
+      Result.Add_Test (Imagelib_Suite.Encoding.Suite);
       return Result;
    end Suite;
 

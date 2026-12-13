@@ -48,7 +48,8 @@ against the file, which may decode with more memory free or at a smaller
 `Imagelib.Encoding` writes, too: `To_PNG` (8-bit RGBA), and the icon
 containers an application ships, `To_ICO` (Windows) and `To_ICNS` (macOS),
 both holding PNGs -- so one SVG, drawn at each size, gives every icon a
-program needs.
+program needs; `Windows_Icon` and `Mac_Icon` do exactly that, at every size
+each system asks for.
 
 - `alr build` builds the library; `alr test` builds and runs the suite in
   `tests/`.

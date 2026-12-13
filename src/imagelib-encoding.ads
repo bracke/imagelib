@@ -32,4 +32,26 @@ package Imagelib.Encoding is
    function To_ICNS (Sizes : Image_List) return Byte_Array
      with Pre => (for all S of Sizes => S.Width = S.Height);
 
+   --  An SVG that could not be drawn.
+   Icon_Error : exception;
+
+   --  A program's Windows icon: the SVG drawn at 16, 20, 24, 32, 40, 48, 64,
+   --  96, 128 and 256 pixels -- the sizes Explorer, the taskbar and the Start
+   --  menu ask for at 100 to 200% -- as an .ico. A drawing that is not square
+   --  is centred on a transparent square.
+   --
+   --  @param SVG The icon's drawing.
+   --  @return The .ico file's bytes.
+   --  @raise Icon_Error when the SVG cannot be drawn.
+   function Windows_Icon (SVG : Byte_Array) return Byte_Array;
+
+   --  A program's macOS icon: the SVG drawn at 16 to 1024 pixels, each power
+   --  of two, as an .icns with every 1x and Retina type. Not square: centred,
+   --  as for Windows_Icon.
+   --
+   --  @param SVG The icon's drawing.
+   --  @return The .icns file's bytes.
+   --  @raise Icon_Error when the SVG cannot be drawn.
+   function Mac_Icon (SVG : Byte_Array) return Byte_Array;
+
 end Imagelib.Encoding;

@@ -25,6 +25,7 @@ package body Imagelib_Suite.Encoding is
    procedure Test_PNG (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_ICO (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_ICNS (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Program_Icons (T : in out AUnit.Test_Cases.Test_Case'Class);
 
    overriding procedure Register_Tests (T : in out Case_Type) is
    begin
@@ -34,6 +35,8 @@ package body Imagelib_Suite.Encoding is
         (T, Test_ICO'Access, "an .ico of PNGs is read back by the ICO decoder");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_ICNS'Access, "an .icns holds each size as its 1x and 2x types");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Program_Icons'Access, "one SVG, not square, gives a program's .ico and .icns at every size");
    end Register_Tests;
 
    --  A Side x Side image whose every byte differs from its neighbours',
@@ -131,6 +134,42 @@ package body Imagelib_Suite.Encoding is
       Assert (Kinds (1 .. Last) = "icp4icp5ic11", "16 as icp4, 32 as icp5 and 16@2x; side 20 left out: "
               & Kinds (1 .. Last));
    end Test_ICNS;
+
+   procedure Test_Program_Icons (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      Text : constant String :=
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 8'>"
+        & "<rect width='16' height='8' fill='#2f8ee5'/></svg>";
+      SVG  : Imagelib.Byte_Array (1 .. Text'Length);
+   begin
+      for I in Text'Range loop
+         SVG (Ada.Streams.Stream_Element_Offset (I - Text'First + 1)) := Character'Pos (Text (I));
+      end loop;
+      declare
+         ICO    : constant Imagelib.Byte_Array := Imagelib.Encoding.Windows_Icon (SVG);
+         ICNS   : constant Imagelib.Byte_Array := Imagelib.Encoding.Mac_Icon (SVG);
+         Back   : Imagelib.Image;
+         Status : Imagelib.Outcome;
+      begin
+         Assert (ICO (5) = 10, "ten sizes in the .ico");
+         Imagelib.Decode (ICO, Back, Status);
+         Assert (Status = Imagelib.Decoded and then Back.Width = 256 and then Back.Height = 256,
+                 "the largest is 256 square");
+         Assert (Back.Pixels.Element (3) = 0 and then Back.Pixels.Element (4 * 128 * 256 + 3) = 255,
+                 "a wide drawing is centred: transparent above, opaque across the middle");
+         Assert (Character'Val (ICNS (1)) = 'i' and then ICNS'Length > 10_000, "an .icns of every size");
+      end;
+      begin
+         declare
+            Unused : constant Imagelib.Byte_Array := Imagelib.Encoding.Windows_Icon ([1, 2, 3]);
+         begin
+            Assert (False, "bytes that are no SVG are refused");
+         end;
+      exception
+         when Imagelib.Encoding.Icon_Error =>
+            null;
+      end;
+   end Test_Program_Icons;
 
    function Suite return AUnit.Test_Suites.Access_Test_Suite is
       Result : constant AUnit.Test_Suites.Access_Test_Suite := new AUnit.Test_Suites.Test_Suite;

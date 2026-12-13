@@ -103,9 +103,26 @@ package body Imagelib.Encoding is
       Put_32_BE (Into, CRC (Into, Start));
    end Put_Chunk;
 
+   type Zlib_Bytes_Access is access Zlib.Byte_Array;
+   procedure Free is new Ada.Unchecked_Deallocation (Zlib.Byte_Array, Zlib_Bytes_Access);
+
+   --  The IDAT chunk of compressed rows, written straight from zlib's bytes.
+   procedure Put_Data_Chunk (Into : in out Buffers.Vector; Data : Zlib.Byte_Array) is
+      Start : Natural;
+   begin
+      Put_32_BE (Into, Interfaces.Unsigned_32 (Data'Length));
+      Start := Natural (Into.Length);
+      Put (Into, [Character'Pos ('I'), Character'Pos ('D'), Character'Pos ('A'), Character'Pos ('T')]);
+      for B of Data loop
+         Into.Append (Byte (B));
+      end loop;
+      Put_32_BE (Into, CRC (Into, Start));
+   end Put_Data_Chunk;
+
    function To_PNG (Source : Image) return Byte_Array is
       Row   : constant Natural := 4 * Source.Width;
-      Raw   : Zlib.Byte_Array (0 .. (Row + 1) * Source.Height - 1);
+      --  On the heap: a 1024 x 1024 icon's rows are 4 MiB, past a task's stack.
+      Raw   : Zlib_Bytes_Access := new Zlib.Byte_Array (0 .. (Row + 1) * Source.Height - 1);
       Out_B : Buffers.Vector;
       Head  : Buffers.Vector;
       State : Zlib.Status_Code;
@@ -119,15 +136,11 @@ package body Imagelib.Encoding is
          end loop;
       end loop;
       declare
-         Packed : constant Zlib.Byte_Array := Zlib.Deflate (Raw, Zlib.Compression_Level'Last, State);
-         Data   : Byte_Array (1 .. Offset (Packed'Length));
+         Packed : constant Zlib.Byte_Array := Zlib.Deflate (Raw.all, Zlib.Default_Level, State);
       begin
          if State /= Zlib.Ok then
             raise Program_Error with "zlib could not compress the image: " & State'Image;
          end if;
-         for I in Packed'Range loop
-            Data (Offset (I - Packed'First + 1)) := Byte (Packed (I));
-         end loop;
          Put (Out_B, [16#89#, 16#50#, 16#4E#, 16#47#, 16#0D#, 16#0A#, 16#1A#, 16#0A#]);
          Put_32_BE (Head, Interfaces.Unsigned_32 (Source.Width));
          Put_32_BE (Head, Interfaces.Unsigned_32 (Source.Height));
@@ -135,10 +148,15 @@ package body Imagelib.Encoding is
          --  filtering, no interlace.
          Put (Head, [8, 6, 0, 0, 0]);
          Put_Chunk (Out_B, "IHDR", To_Array (Head));
-         Put_Chunk (Out_B, "IDAT", Data);
+         Put_Data_Chunk (Out_B, Packed);
          Put_Chunk (Out_B, "IEND", [1 .. 0 => 0]);
       end;
+      Free (Raw);
       return To_Array (Out_B);
+   exception
+      when others =>
+         Free (Raw);
+         raise;
    end To_PNG;
 
    ---------
@@ -218,5 +236,47 @@ package body Imagelib.Encoding is
       Out_B.Append_Vector (Body_B);
       return To_Array (Out_B);
    end To_ICNS;
+
+   -----------
+   -- Icons --
+   -----------
+
+   type Side_List is array (Positive range <>) of Positive;
+
+   --  The SVG drawn to fit Side x Side, centred on a transparent square.
+   function Drawn (SVG : Byte_Array; Side : Positive) return Image is
+      Fitted : Image;
+      Status : Outcome;
+   begin
+      Decode (SVG, Fitted, Status, Max_Side => Side, Upscale => True);
+      if Status /= Decoded or else Fitted.Width = 0 then
+         raise Icon_Error with "the SVG could not be drawn at" & Side'Image & ": " & Status'Image;
+      end if;
+      if Fitted.Width = Side and then Fitted.Height = Side then
+         return Fitted;
+      end if;
+      declare
+         Square : Image := Blank (Side, Side);
+         Left   : constant Natural := (Side - Fitted.Width) / 2;
+         Top    : constant Natural := (Side - Fitted.Height) / 2;
+      begin
+         for Y in 0 .. Fitted.Height - 1 loop
+            for X in 0 .. 4 * Fitted.Width - 1 loop
+               Square.Pixels.Replace_Element
+                 (4 * ((Top + Y) * Side + Left) + X, Fitted.Pixels.Element (4 * Y * Fitted.Width + X));
+            end loop;
+         end loop;
+         return Square;
+      end;
+   end Drawn;
+
+   function Drawings (SVG : Byte_Array; Sides : Side_List) return Image_List is
+     ([for I in Sides'Range => Drawn (SVG, Sides (I))]);
+
+   function Windows_Icon (SVG : Byte_Array) return Byte_Array is
+     (To_ICO (Drawings (SVG, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256])));
+
+   function Mac_Icon (SVG : Byte_Array) return Byte_Array is
+     (To_ICNS (Drawings (SVG, [16, 32, 64, 128, 256, 512, 1024])));
 
 end Imagelib.Encoding;

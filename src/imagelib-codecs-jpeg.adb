@@ -142,15 +142,41 @@ package body Imagelib.Codecs.JPEG is
       Input   : aliased Jpeglib.Streams.Memory_Source;
       Decoder : Jpeglib.Decoding.Decoder;
       Step : Jpeglib.Results.Result;
+      --  The part of its size the decoder is asked for, and that as a
+      --  divisor: the smallest that leaves half as much again as is wanted,
+      --  for the scaling that follows to work from.
+      Scaling : Jpeglib.Decoding.IDCT_Scaling_Mode := Jpeglib.Decoding.Full_Size;
+      Factor  : Positive := 1;
    begin
       Result := (others => <>);
       Turn   := 1;
       Source_Width := 0;
       Source_Height := 0;
+      declare
+         Full_W, Full_H : Natural;
+         Stored_Turn    : Orientation;
+         Longest        : Natural;
+      begin
+         if Wanted_Side in 1 .. Natural'Last / 12
+           and then Extent (Data, Full_W, Full_H, Stored_Turn)
+         then
+            Longest := Natural'Max (Full_W, Full_H);
+            if Longest / 8 >= Wanted_Side + Wanted_Side / 2 then
+               Scaling := Jpeglib.Decoding.Eighth_Size;
+               Factor  := 8;
+            elsif Longest / 4 >= Wanted_Side + Wanted_Side / 2 then
+               Scaling := Jpeglib.Decoding.Quarter_Size;
+               Factor  := 4;
+            elsif Longest / 2 >= Wanted_Side + Wanted_Side / 2 then
+               Scaling := Jpeglib.Decoding.Half_Size;
+               Factor  := 2;
+            end if;
+         end if;
+      end;
       Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
       Jpeglib.Decoding.Initialize
         (Decoder, Input'Access,
-         (Output_Format => Jpeglib.Images.RGBA_32, Alpha_Fill => 255, others => <>),
+         (Output_Format => Jpeglib.Images.RGBA_32, Alpha_Fill => 255, IDCT_Scaling => Scaling, others => <>),
          Limits_For (Bounds));
       Step := Jpeglib.Decoding.Read_Header (Decoder);
       if not Jpeglib.Results.Succeeded (Step) then
@@ -176,13 +202,13 @@ package body Imagelib.Codecs.JPEG is
             return;
          end if;
          declare
-            W      : constant Natural := Natural (Info.Width);
-            H      : constant Natural := Natural (Info.Height);
+            W      : constant Natural := (Natural (Info.Width) + Factor - 1) / Factor;
+            H      : constant Natural := (Natural (Info.Height) + Factor - 1) / Factor;
             Bytes  : constant Natural := 4 * W * H;
             View   : Jpeglib.Images.Mutable_Image_View :=
               (Descriptor =>
-                 (Width            => Info.Width,
-                  Height           => Info.Height,
+                 (Width            => Jpeglib.Image_Width (W),
+                  Height           => Jpeglib.Image_Height (H),
                   Format           => Jpeglib.Images.RGBA_32,
                   Stride           => Jpeglib.Row_Stride (4 * W),
                   Accessible_Bytes => Jpeglib.Byte_Count (Bytes)),
@@ -260,8 +286,8 @@ package body Imagelib.Codecs.JPEG is
             end;
             Free (Pixels);
             Turn   := Turn_Of (Info);
-            Source_Width := W;
-            Source_Height := H;
+            Source_Width := Natural (Info.Width);
+            Source_Height := Natural (Info.Height);
             Status := Decoded;
          end;
       end;

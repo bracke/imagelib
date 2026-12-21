@@ -21,12 +21,15 @@ package body Imagelib_Suite.JPEG_GIF is
 
    procedure Test_JPEG (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_GIF (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Reduced (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
 
    overriding procedure Register_Tests (T : in out Case_Type) is
    begin
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_JPEG'Access, "baseline, progressive and grey JPEG decode close to PIL's pixels");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Reduced'Access, "a JPEG wanted small, decoded reduced, is its full decode scaled");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_GIF'Access, "GIF palette, transparency, interlacing and an animation's first frame, exactly");
       AUnit.Test_Cases.Registration.Register_Routine
@@ -46,6 +49,41 @@ package body Imagelib_Suite.JPEG_GIF is
         ("gradient_progressive.jpg", "gradient_progressive.jpg.rgba", Max_Allowed => 16, Mean_Allowed => 4.0);
       S.Assert_Decodes_As ("grey.jpg", "grey.jpg.rgba", Max_Allowed => 16, Mean_Allowed => 4.0);
    end Test_JPEG;
+
+   --  Asked for small, a JPEG is decoded at a half, a quarter or an eighth
+   --  of its size; that must be the picture its full decode scales to.
+   procedure Test_Reduced (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      use type Imagelib.Outcome;
+
+      procedure Check (Name : String; Side : Positive) is
+         Data          : constant Imagelib.Byte_Array := S.Read (Name);
+         Small, Full   : Imagelib.Image;
+         Status        : Imagelib.Outcome;
+         Fit_W, Fit_H  : Positive;
+         Label         : constant String := Name & " at" & Side'Image;
+      begin
+         Imagelib.Decode (Data, Small, Status, Max_Side => Side);
+         Assert (Status = Imagelib.Decoded, Label & ": decodes");
+         Imagelib.Decode (Data, Full, Status);
+         Imagelib.Fit (Full.Width, Full.Height, Side, Fit_W, Fit_H);
+         Assert (Small.Width = Fit_W and then Small.Height = Fit_H, Label & ": the fit of its own size");
+         --  Two or three pixels of a steep gradient differ more by how they
+         --  were sampled than a picture does: the eighth is given more room.
+         Assert (S.Max_Difference (Small, Imagelib.Scale (Full, Fit_W, Fit_H)) <= (if Side = 2 then 24 else 12),
+                 Label & ": the full decode's picture, scaled; off by"
+                 & S.Max_Difference (Small, Imagelib.Scale (Full, Fit_W, Fit_H))'Image);
+      end Check;
+   begin
+      --  24 x 16: a half at 8, a quarter at 4, an eighth at 2.
+      for Side in 2 .. 8 loop
+         if Side in 2 | 4 | 8 then
+            Check ("gradient.jpg", Side);
+            Check ("gradient_progressive.jpg", Side);
+            Check ("grey.jpg", Side);
+         end if;
+      end loop;
+   end Test_Reduced;
 
    procedure Test_GIF (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);

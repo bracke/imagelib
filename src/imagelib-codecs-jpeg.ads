@@ -18,8 +18,9 @@ package Imagelib.Codecs.JPEG is
 
    --  Decode the image to RGBA (Imagelib.Image's layout), as stored: the
    --  orientation is given, not applied. At its own size, or -- told the
-   --  longest side the caller wants -- averaged down by a whole factor to
-   --  no less than twice that, which the caller scales the rest of the way
+   --  longest side the caller wants -- decoded at a half, a quarter or an
+   --  eighth of it and averaged down by a whole factor, to no less than
+   --  half as much again as that, which the caller scales the rest of the way
    --  (to the fit of Source_Width x Source_Height, not of the smaller
    --  result's). A header over Bounds is Over_Limit before anything is
    --  allocated.

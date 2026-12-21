@@ -22,6 +22,7 @@ package body Imagelib_Suite.JPEG_GIF is
    procedure Test_JPEG (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_GIF (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Reduced (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Embedded_Preview (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
 
    overriding procedure Register_Tests (T : in out Case_Type) is
@@ -30,6 +31,8 @@ package body Imagelib_Suite.JPEG_GIF is
         (T, Test_JPEG'Access, "baseline, progressive and grey JPEG decode close to PIL's pixels");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Reduced'Access, "a JPEG wanted small, decoded reduced, is its full decode scaled");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Embedded_Preview'Access, "a camera's EXIF preview is used when large enough and of the same shape");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_GIF'Access, "GIF palette, transparency, interlacing and an animation's first frame, exactly");
       AUnit.Test_Cases.Registration.Register_Routine
@@ -84,6 +87,35 @@ package body Imagelib_Suite.JPEG_GIF is
          end if;
       end loop;
    end Test_Reduced;
+
+   --  A camera's EXIF preview stands in for the picture when it is as large
+   --  as wanted and of its shape; otherwise the picture itself is decoded.
+   --  The fixtures' picture is a green-blue gradient, their preview red.
+   procedure Test_Embedded_Preview (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      use type Imagelib.Outcome;
+
+      --  The red of the centre pixel.
+      function Centre_Red (Img : Imagelib.Image) return Natural is
+        (Natural (Img.Pixels.Element (4 * ((Img.Height / 2) * Img.Width + Img.Width / 2))));
+
+      procedure Check (Name : String; Side : Positive; Preview : Boolean) is
+         Img    : Imagelib.Image;
+         Status : Imagelib.Outcome;
+         Label  : constant String := Name & " at" & Side'Image;
+      begin
+         Imagelib.Decode (S.Read (Name), Img, Status, Max_Side => Side);
+         Assert (Status = Imagelib.Decoded, Label & ": decodes");
+         Assert (Img.Width = Side and then Img.Height = Side * 3 / 4, Label & ": the fit of the picture's size");
+         Assert ((Centre_Red (Img) > 150) = Preview,
+                 Label & (if Preview then ": the preview" else ": the picture itself") & " is not what came back");
+      end Check;
+   begin
+      Check ("exif_preview.jpg", 100, Preview => True);
+      Check ("exif_preview.jpg", 160, Preview => True);
+      Check ("exif_preview.jpg", 200, Preview => False);
+      Check ("exif_preview_letterboxed.jpg", 100, Preview => False);
+   end Test_Embedded_Preview;
 
    procedure Test_GIF (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);

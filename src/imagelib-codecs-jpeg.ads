@@ -21,6 +21,8 @@ package Imagelib.Codecs.JPEG is
    --  longest side the caller wants -- decoded at a half, a quarter or an
    --  eighth of it and averaged down by a whole factor, to no less than
    --  half as much again as that, which the caller scales the rest of the way
+   --  -- or, when the camera stored a preview of the picture's shape at
+   --  least that large in its EXIF block, that preview
    --  (to the fit of Source_Width x Source_Height, not of the smaller
    --  result's). A header over Bounds is Over_Limit before anything is
    --  allocated.

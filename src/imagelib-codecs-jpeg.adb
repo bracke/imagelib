@@ -14,6 +14,7 @@ with Imagelib.Failures;
 package body Imagelib.Codecs.JPEG is
 
    use type Ada.Streams.Stream_Element_Offset;
+   use type Ada.Streams.Stream_Element;
 
    use type Jpeglib.Errors.Error_Code;
 
@@ -79,6 +80,108 @@ package body Imagelib.Codecs.JPEG is
 
    --  The orientation a header's EXIF block gives, 1 without one; the
    --  orientations are listed in EXIF's order, from 1.
+   --  Where the preview a camera stores in its EXIF block (the JPEG that
+   --  IFD1's JPEGInterchangeFormat tags point at) lies in Data, if it has
+   --  one wholly inside its APP1 segment.
+   function Embedded_Preview
+     (Data  : Byte_Array;
+      First : out Ada.Streams.Stream_Element_Offset;
+      Last  : out Ada.Streams.Stream_Element_Offset) return Boolean
+   is
+      subtype Offset is Ada.Streams.Stream_Element_Offset;
+      P : Offset := Data'First;
+
+      function U16 (At_Byte : Offset; Big : Boolean) return Natural is
+        (if Big then Natural (Data (At_Byte)) * 256 + Natural (Data (At_Byte + 1))
+         else Natural (Data (At_Byte + 1)) * 256 + Natural (Data (At_Byte)));
+
+      function U32 (At_Byte : Offset; Big : Boolean) return Long_Long_Integer is
+        (if Big then Long_Long_Integer (U16 (At_Byte, True)) * 65_536 + Long_Long_Integer (U16 (At_Byte + 2, True))
+         else Long_Long_Integer (U16 (At_Byte + 2, False)) * 65_536 + Long_Long_Integer (U16 (At_Byte, False)));
+
+      --  The preview in the EXIF block from Tiff to Segment_End.
+      function From_Tiff (Tiff, Segment_End : Offset) return Boolean is
+         Big     : Boolean;
+         Ifd     : Long_Long_Integer;
+         Entries : Natural;
+         Start   : Long_Long_Integer := -1;
+         Length  : Long_Long_Integer := -1;
+         Item    : Offset;
+
+         function Inside (From : Long_Long_Integer; Count : Long_Long_Integer) return Boolean is
+           (From >= 0 and then Count >= 0
+            and then From + Count <= Long_Long_Integer (Segment_End - Tiff) + 1);
+      begin
+         if not Inside (0, 8) then
+            return False;
+         elsif Data (Tiff) = Character'Pos ('M') and then Data (Tiff + 1) = Character'Pos ('M') then
+            Big := True;
+         elsif Data (Tiff) = Character'Pos ('I') and then Data (Tiff + 1) = Character'Pos ('I') then
+            Big := False;
+         else
+            return False;
+         end if;
+         --  IFD0, then the IFD it links to: IFD1, the preview's.
+         Ifd := U32 (Tiff + 4, Big);
+         for Directory in 0 .. 1 loop
+            if Ifd = 0 or else not Inside (Ifd, 2) then
+               return False;
+            end if;
+            Entries := U16 (Tiff + Offset (Ifd), Big);
+            if not Inside (Ifd + 2, Long_Long_Integer (Entries) * 12 + 4) then
+               return False;
+            end if;
+            if Directory = 0 then
+               Ifd := U32 (Tiff + Offset (Ifd) + 2 + Offset (Entries) * 12, Big);
+            else
+               for K in 0 .. Entries - 1 loop
+                  Item := Tiff + Offset (Ifd) + 2 + Offset (K) * 12;
+                  case U16 (Item, Big) is
+                     when 16#0201# => Start := U32 (Item + 8, Big);
+                     when 16#0202# => Length := U32 (Item + 8, Big);
+                     when others => null;
+                  end case;
+               end loop;
+            end if;
+         end loop;
+         if Length < 4 or else not Inside (Start, Length) then
+            return False;
+         end if;
+         First := Tiff + Offset (Start);
+         Last := First + Offset (Length) - 1;
+         return Data (First) = 16#FF# and then Data (First + 1) = 16#D8#;
+      end From_Tiff;
+
+      Marker : Byte;
+      Length : Natural;
+   begin
+      First := Data'First;
+      Last := Data'First - 1;
+      if Data'Length < 4 or else Data (P) /= 16#FF# or else Data (P + 1) /= 16#D8# then
+         return False;
+      end if;
+      P := P + 2;
+      --  The segments before the first scan.
+      while P + 3 <= Data'Last and then Data (P) = 16#FF# loop
+         Marker := Data (P + 1);
+         exit when Marker = 16#DA# or else Marker = 16#D9#;
+         Length := U16 (P + 2, True);
+         exit when Length < 2 or else P + 1 + Offset (Length) > Data'Last;
+         if Marker = 16#E1# and then Length >= 16
+           and then Data (P + 4) = Character'Pos ('E') and then Data (P + 5) = Character'Pos ('x')
+           and then Data (P + 6) = Character'Pos ('i') and then Data (P + 7) = Character'Pos ('f')
+           and then Data (P + 8) = 0 and then Data (P + 9) = 0
+         then
+            return From_Tiff (P + 10, P + 1 + Offset (Length));
+         end if;
+         P := P + 2 + Offset (Length);
+      end loop;
+      return False;
+   exception
+      when Constraint_Error =>
+         return False;
+   end Embedded_Preview;
+
    function Turn_Of (Info : Jpeglib.Decoding.Image_Info) return Orientation is
       Code : constant Natural := Jpeglib.Metadata.Exif_Orientation'Pos (Info.Exif_Orientation);
    begin
@@ -156,10 +259,33 @@ package body Imagelib.Codecs.JPEG is
          Full_W, Full_H : Natural;
          Stored_Turn    : Orientation;
          Longest        : Natural;
+         First, Last    : Ada.Streams.Stream_Element_Offset;
+         Small_W, Small_H : Natural;
+         Small_Turn     : Orientation;
       begin
          if Wanted_Side in 1 .. Natural'Last / 12
            and then Extent (Data, Full_W, Full_H, Stored_Turn)
          then
+            --  A camera's own preview, when it is as large as wanted and of
+            --  the picture's shape (not letterboxed): nothing else to decode.
+            if Embedded_Preview (Data, First, Last)
+              and then Extent (Data (First .. Last), Small_W, Small_H, Small_Turn)
+              and then Natural'Max (Small_W, Small_H) >= Wanted_Side
+              and then Natural'Max (Small_W, Small_H) < Natural'Max (Full_W, Full_H)
+              and then abs (Long_Long_Integer (Small_W) * Long_Long_Integer (Full_H)
+                            - Long_Long_Integer (Small_H) * Long_Long_Integer (Full_W))
+                       * 100 <= Long_Long_Integer (Full_W) * Long_Long_Integer (Full_H)
+            then
+               Decode (Data (First .. Last), Bounds, Result, Status, Small_Turn, Small_W, Small_H);
+               if Status = Decoded then
+                  Free (Storage);
+                  Turn := Stored_Turn;
+                  Source_Width := Full_W;
+                  Source_Height := Full_H;
+                  return;
+               end if;
+               Result := (others => <>);
+            end if;
             Longest := Natural'Max (Full_W, Full_H);
             if Longest / 8 >= Wanted_Side + Wanted_Side / 2 then
                Scaling := Jpeglib.Decoding.Eighth_Size;
@@ -316,7 +442,6 @@ package body Imagelib.Codecs.JPEG is
       Output     : in out Byte_Array;
       Status     : out Outcome)
    is
-      use type Ada.Streams.Stream_Element;
 
       subtype Offset is Ada.Streams.Stream_Element_Offset;
 

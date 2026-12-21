@@ -361,6 +361,8 @@ package body Imagelib is
    is
       Kind : constant Format := Detect (Data);
       Turn : Imagelib.Codecs.Orientation := 1;
+      --  The image's own size where a codec hands over a smaller one (JPEG).
+      Full_W, Full_H : Natural := 0;
    begin
       Result := (others => <>);
       if Data'Length > Offset (Bounds.Max_Input_Bytes) then
@@ -395,7 +397,12 @@ package body Imagelib is
             end if;
             return;
          when PNG  => Imagelib.Codecs.PNG.Decode (Data, Bounds, Result, Status);
-         when JPEG => Imagelib.Codecs.JPEG.Decode (Data, Bounds, Result, Status, Turn);
+         when JPEG =>
+            --  Told the size wanted, so a photo comes back near it and not
+            --  at its own; only when it may not be scaled up afterwards.
+            Imagelib.Codecs.JPEG.Decode
+              (Data, Bounds, Result, Status, Turn, Full_W, Full_H,
+               Wanted_Side => (if Upscale then 0 else Max_Side));
          when GIF  => Imagelib.Codecs.GIF.Decode (Data, Bounds, Result, Status);
          when BMP  => Imagelib.Codecs.BMP.Decode (Data, Bounds, Result, Status);
          when ICO  => Imagelib.Codecs.ICO.Decode (Data, Bounds, Result, Status);
@@ -420,7 +427,15 @@ package body Imagelib is
          declare
             Fit_W, Fit_H : Positive;
          begin
-            Fit (Result.Width, Result.Height, Max_Side, Fit_W, Fit_H);
+            --  The fit of the image's own size, whatever smaller size a
+            --  codec handed it over at.
+            if Full_W = 0 or else Full_H = 0 then
+               Fit (Result.Width, Result.Height, Max_Side, Fit_W, Fit_H);
+            elsif Orient and then Imagelib.Codecs.Swaps (Turn) then
+               Fit (Full_H, Full_W, Max_Side, Fit_W, Fit_H);
+            else
+               Fit (Full_W, Full_H, Max_Side, Fit_W, Fit_H);
+            end if;
             if Fit_W /= Result.Width or else Fit_H /= Result.Height then
                Result := Scale (Result, Fit_W, Fit_H);
             end if;

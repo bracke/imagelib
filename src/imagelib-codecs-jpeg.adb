@@ -128,11 +128,14 @@ package body Imagelib.Codecs.JPEG is
    end Extent;
 
    procedure Decode
-     (Data   : Byte_Array;
-      Bounds : Limits;
-      Result : out Image;
-      Status : out Outcome;
-      Turn   : out Orientation)
+     (Data        : Byte_Array;
+      Bounds      : Limits;
+      Result      : out Image;
+      Status      : out Outcome;
+      Turn        : out Orientation;
+      Source_Width  : out Natural;
+      Source_Height : out Natural;
+      Wanted_Side : Natural := 0)
    is
       Storage : Copy_Access := Copy_Of (Data);
       Pixels  : Jpeglib.Streams.Byte_Array_Access;
@@ -142,6 +145,8 @@ package body Imagelib.Codecs.JPEG is
    begin
       Result := (others => <>);
       Turn   := 1;
+      Source_Width := 0;
+      Source_Height := 0;
       Jpeglib.Streams.Open (Input, Jpeglib.Streams.Const_Byte_Array_Access (Storage));
       Jpeglib.Decoding.Initialize
         (Decoder, Input'Access,
@@ -200,11 +205,63 @@ package body Imagelib.Codecs.JPEG is
                      Target (I) := Byte (Pixels (Positive (I + 1)));
                   end loop;
                end Copy;
+
+               --  How many source pixels a side go into one of the result's
+               --  when the caller wants no more than Wanted_Side: a photo is
+               --  many times a preview's size, and turning and scaling all of
+               --  it cost more than decoding it did. Averaged, so nothing
+               --  aliases, and to no less than twice the size wanted, so the
+               --  caller's own scaling the rest of the way loses nothing.
+               Step_Size : constant Positive :=
+                 (if Wanted_Side = 0 or else Wanted_Side > Natural'Last / 2 then 1
+                  else Positive'Max (1, Natural'Max (W, H) / (2 * Wanted_Side)));
+               Small_W   : constant Positive := Positive'Max (1, W / Step_Size);
+               Small_H   : constant Positive := Positive'Max (1, H / Step_Size);
+
+               procedure Average (Target : in out Byte_Array) is
+                  Rows, Columns, Count : Positive;
+                  Base                 : Positive;
+                  R, G, B, A           : Natural;
+                  Next                 : Ada.Streams.Stream_Element_Offset := Target'First;
+               begin
+                  for Y in 0 .. Small_H - 1 loop
+                     Rows := Positive'Max (1, Natural'Min (Step_Size, H - Y * Step_Size));
+                     for X in 0 .. Small_W - 1 loop
+                        Columns := Positive'Max (1, Natural'Min (Step_Size, W - X * Step_Size));
+                        R := 0;
+                        G := 0;
+                        B := 0;
+                        A := 0;
+                        for Row in 0 .. Rows - 1 loop
+                           Base := 4 * ((Y * Step_Size + Row) * W + X * Step_Size) + 1;
+                           for Column in 0 .. Columns - 1 loop
+                              R := R + Natural (Pixels (Base));
+                              G := G + Natural (Pixels (Base + 1));
+                              B := B + Natural (Pixels (Base + 2));
+                              A := A + Natural (Pixels (Base + 3));
+                              Base := Base + 4;
+                           end loop;
+                        end loop;
+                        Count := Rows * Columns;
+                        Target (Next) := Byte ((R + Count / 2) / Count);
+                        Target (Next + 1) := Byte ((G + Count / 2) / Count);
+                        Target (Next + 2) := Byte ((B + Count / 2) / Count);
+                        Target (Next + 3) := Byte ((A + Count / 2) / Count);
+                        Next := Next + 4;
+                     end loop;
+                  end loop;
+               end Average;
             begin
-               Imagelib.Buffers.Fill (Result, W, H, Copy'Access);
+               if Step_Size >= 2 then
+                  Imagelib.Buffers.Fill (Result, Small_W, Small_H, Average'Access);
+               else
+                  Imagelib.Buffers.Fill (Result, W, H, Copy'Access);
+               end if;
             end;
             Free (Pixels);
             Turn   := Turn_Of (Info);
+            Source_Width := W;
+            Source_Height := H;
             Status := Decoded;
          end;
       end;
@@ -218,6 +275,8 @@ package body Imagelib.Codecs.JPEG is
          Result := (others => <>);
          Status := Imagelib.Failures.Outcome_Of (Error);
          Turn   := 1;
+         Source_Width := 0;
+         Source_Height := 0;
    end Decode;
 
    procedure Decode_Embedded

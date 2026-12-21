@@ -16,21 +16,31 @@ package Imagelib.Codecs.JPEG is
       Height : out Natural;
       Turn   : out Orientation) return Boolean;
 
-   --  Decode the image at its own size to RGBA (Imagelib.Image's layout), as
-   --  stored: the orientation is given, not applied. A header over Bounds is
-   --  Over_Limit before anything is allocated.
+   --  Decode the image to RGBA (Imagelib.Image's layout), as stored: the
+   --  orientation is given, not applied. At its own size, or -- told the
+   --  longest side the caller wants -- averaged down by a whole factor to
+   --  no less than twice that, which the caller scales the rest of the way
+   --  (to the fit of Source_Width x Source_Height, not of the smaller
+   --  result's). A header over Bounds is Over_Limit before anything is
+   --  allocated.
    --
    --  @param Data The encoded image.
    --  @param Bounds What the decode may cost.
    --  @param Result The pixels when Status is Decoded; empty otherwise.
    --  @param Status How the decode went.
    --  @param Turn The orientation its EXIF block gives, 1 without one.
+   --  @param Source_Width The image's own width as stored, 0 unless Decoded.
+   --  @param Source_Height The image's own height as stored, 0 unless Decoded.
+   --  @param Wanted_Side The longest side wanted, 0 for the image's own size.
    procedure Decode
-     (Data   : Byte_Array;
-      Bounds : Limits;
-      Result : out Image;
-      Status : out Outcome;
-      Turn   : out Orientation);
+     (Data        : Byte_Array;
+      Bounds      : Limits;
+      Result      : out Image;
+      Status      : out Outcome;
+      Turn        : out Orientation;
+      Source_Width  : out Natural;
+      Source_Height : out Natural;
+      Wanted_Side : Natural := 0);
 
    --  How a JPEG stream held in a container stores its colour, as the
    --  container (not the stream, which may carry no JFIF or Adobe marker)

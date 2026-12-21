@@ -1,5 +1,5 @@
-with GNAT.CRC32;
 
+with Interfaces;
 with Zlib;
 
 with Imagelib.Buffers;
@@ -119,13 +119,56 @@ package body Imagelib.Codecs.PNG is
    --  Whether the CRC after a chunk's data matches its type and data; the
    --  chunk's length field is at zero-based Index, and the whole chunk has
    --  been checked to lie in Data.
-   function CRC_Holds (Data : Byte_Array; Index, Length : Big) return Boolean is
-      Sum  : GNAT.CRC32.CRC32;
-      From : constant Offset := Data'First + Offset (Index + 4);
+   --  The CRC-32 tables for four bytes at a time ("slicing by 4"): Table
+   --  (0) is the usual byte table, Table (K) a byte's effect K bytes on.
+   type CRC_Row is array (Byte) of Interfaces.Unsigned_32;
+   type CRC_Tables is array (0 .. 3) of CRC_Row;
+
+   function Make_Tables return CRC_Tables is
+      use Interfaces;
+      Result : CRC_Tables;
+      C      : Unsigned_32;
    begin
-      GNAT.CRC32.Initialize (Sum);
-      GNAT.CRC32.Update (Sum, Data (From .. From + Offset (Length + 4) - 1));
-      return Big (GNAT.CRC32.Get_Value (Sum)) = U32 (Data, Index + 8 + Length);
+      for N in Byte loop
+         C := Unsigned_32 (N);
+         for Ignored in 1 .. 8 loop
+            C := (if (C and 1) /= 0 then 16#EDB8_8320# xor Shift_Right (C, 1) else Shift_Right (C, 1));
+         end loop;
+         Result (0) (N) := C;
+      end loop;
+      for K in 1 .. 3 loop
+         for N in Byte loop
+            C := Result (K - 1) (N);
+            Result (K) (N) := Shift_Right (C, 8) xor Result (0) (Byte (C and 16#FF#));
+         end loop;
+      end loop;
+      return Result;
+   end Make_Tables;
+
+   Tables : constant CRC_Tables := Make_Tables;
+
+   function CRC_Holds (Data : Byte_Array; Index, Length : Big) return Boolean is
+      use Interfaces;
+      pragma Suppress (Index_Check);
+      From : constant Offset := Data'First + Offset (Index + 4);
+      Last : constant Offset := From + Offset (Length + 4) - 1;
+      C    : Unsigned_32 := 16#FFFF_FFFF#;
+      I    : Offset := From;
+   begin
+      --  The caller has checked the whole chunk lies in Data.
+      pragma Assert (From >= Data'First and then Last <= Data'Last);
+      while I + 3 <= Last loop
+         C := C xor (Unsigned_32 (Data (I)) or Shift_Left (Unsigned_32 (Data (I + 1)), 8)
+                     or Shift_Left (Unsigned_32 (Data (I + 2)), 16) or Shift_Left (Unsigned_32 (Data (I + 3)), 24));
+         C := Tables (3) (Byte (C and 16#FF#)) xor Tables (2) (Byte (Shift_Right (C, 8) and 16#FF#))
+              xor Tables (1) (Byte (Shift_Right (C, 16) and 16#FF#)) xor Tables (0) (Byte (Shift_Right (C, 24)));
+         I := I + 4;
+      end loop;
+      while I <= Last loop
+         C := Shift_Right (C, 8) xor Tables (0) (Byte ((C xor Unsigned_32 (Data (I))) and 16#FF#));
+         I := I + 1;
+      end loop;
+      return Big (C xor 16#FFFF_FFFF#) = U32 (Data, Index + 8 + Length);
    end CRC_Holds;
 
    --  An interlacing pass: its first column and row, and its steps.
@@ -402,7 +445,15 @@ package body Imagelib.Codecs.PNG is
                      Prior : constant Offset := Line - Offset (Stride);
                      Lead  : constant Offset := Offset'Min (Step, Length);
                      Upper : constant Boolean := Row > 0;
+                     --  The row and, when it has one, the row above lie in R:
+                     --  checked once here, so the loops below need not check
+                     --  each byte.
+                     pragma Suppress (Index_Check);
+                     pragma Suppress (Range_Check);
                   begin
+                     if Line + Length - 1 > R'Last or else (Upper and then Prior < R'First) then
+                        return False;
+                     end if;
                      case Kind is
                         when 0 =>
                            null;
@@ -537,7 +588,16 @@ package body Imagelib.Codecs.PNG is
                                     From : Offset := Line;
                                     To   : Offset := Into;
                                     Gap  : constant Offset := 4 * Offset (P.DX);
+                                    --  Bounds once for the row (below), not each byte.
+                                    pragma Suppress (Index_Check);
                                  begin
+                                    if Line + 3 * Offset (Columns) - 1 > R'Last
+                                      or else Into + Gap * (Offset (Columns) - 1) + 3 > Pixels'Last
+                                      or else Into < Pixels'First
+                                    then
+                                       Valid := False;
+                                       return;
+                                    end if;
                                     for Column in 0 .. Offset (Columns) - 1 loop
                                        Pixels (To) := R (From);
                                        Pixels (To + 1) := R (From + 1);

@@ -249,9 +249,19 @@ package body Imagelib.Inflation is
                         elsif Len > Output'Last - Out_Last then
                            raise Overflow;
                         end if;
-                        if Dist >= Len then
+                        if Dist >= Len and then Len > 32 then
                            Output (Out_Last + 1 .. Out_Last + Len) :=
                              Output (Out_Last + 1 - Dist .. Out_Last + Len - Dist);
+                        elsif Dist >= Len then
+                           --  A short copy byte by byte: a slice would be a
+                           --  library call for each. Bounds checked above.
+                           declare
+                              pragma Suppress (Index_Check);
+                           begin
+                              for K in Out_Last + 1 .. Out_Last + Len loop
+                                 Output (K) := Output (K - Dist);
+                              end loop;
+                           end;
                         elsif Dist = 1 then
                            Output (Out_Last + 1 .. Out_Last + Len) := [others => Output (Out_Last)];
                         else

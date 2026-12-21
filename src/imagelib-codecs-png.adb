@@ -369,13 +369,22 @@ package body Imagelib.Codecs.PNG is
 
             --  The Paeth predictor of a byte from its left (A), upper (B)
             --  and upper-left (C) neighbours.
-            function Paeth (A, B, C : Byte) return Byte is
-               P  : constant Integer := Integer (A) + Integer (B) - Integer (C);
-               PA : constant Natural := abs (P - Integer (A));
-               PB : constant Natural := abs (P - Integer (B));
-               PC : constant Natural := abs (P - Integer (C));
+            --  P - A is B - C and P - B is A - C, so the distances need no P.
+            --  Written to choose without branching (the choice is all but
+            --  random from byte to byte): one comparison against the lesser,
+            --  and each pick is a conditional move.
+            function Paeth (A, B, C : Byte) return Byte
+            with Inline
+            is
+               pragma Suppress (Overflow_Check);
+               pragma Suppress (Range_Check);
+               PA : constant Integer := abs (Integer (B) - Integer (C));
+               PB : constant Integer := abs (Integer (A) - Integer (C));
+               PC : constant Integer := abs (Integer (A) + Integer (B) - 2 * Integer (C));
+               Take_A : constant Boolean := PA <= Integer'Min (PB, PC);
+               B_Or_C : constant Byte := (if PB <= PC then B else C);
             begin
-               return (if PA <= PB and then PA <= PC then A elsif PB <= PC then B else C);
+               return (if Take_A then A else B_Or_C);
             end Paeth;
 
             --  Undo the filters of a pass's Rows rows of Stride bytes (the
@@ -427,10 +436,24 @@ package body Imagelib.Codecs.PNG is
                               for I in Line .. Line + Lead - 1 loop
                                  R (I) := R (I) + R (I - Offset (Stride));
                               end loop;
-                              for I in Line + Lead .. Line + Length - 1 loop
-                                 R (I) := R (I) + Paeth (R (I - Step), R (Prior + (I - Line)),
-                                                         R (Prior + (I - Line) - Step));
-                              end loop;
+                              --  Prior + (I - Line) is I - Stride: the byte above.
+                              declare
+                                 Up : constant Offset := Offset (Stride);
+                              begin
+                                 pragma Assert (Prior = Line - Up);
+                                 --  Bounds once for the row, not for each byte.
+                                 if Prior < R'First or else Line + Length - 1 > R'Last then
+                                    return False;
+                                 end if;
+                                 declare
+                                    pragma Suppress (Index_Check);
+                                    pragma Suppress (Range_Check);
+                                 begin
+                                    for I in Line + Lead .. Line + Length - 1 loop
+                                       R (I) := R (I) + Paeth (R (I - Step), R (I - Up), R (I - Up - Step));
+                                    end loop;
+                                 end;
+                              end;
                            else
                               --  No upper neighbours: Paeth (A, 0, 0) is A.
                               for I in Line + Lead .. Line + Length - 1 loop
@@ -510,15 +533,20 @@ package body Imagelib.Codecs.PNG is
                                  Pixels (Into .. Into + 4 * Offset (Columns) - 1) :=
                                    R (Line .. Line + 4 * Offset (Columns) - 1);
                               elsif Head.Depth = 8 and then Head.Colour = 2 and then not Key_Set then
-                                 for Column in 0 .. Offset (Columns) - 1 loop
-                                    declare
-                                       From : constant Offset := Line + 3 * Column;
-                                       To   : constant Offset := Into + 4 * Offset (P.DX) * Column;
-                                    begin
-                                       Pixels (To .. To + 2) := R (From .. From + 2);
+                                 declare
+                                    From : Offset := Line;
+                                    To   : Offset := Into;
+                                    Gap  : constant Offset := 4 * Offset (P.DX);
+                                 begin
+                                    for Column in 0 .. Offset (Columns) - 1 loop
+                                       Pixels (To) := R (From);
+                                       Pixels (To + 1) := R (From + 1);
+                                       Pixels (To + 2) := R (From + 2);
                                        Pixels (To + 3) := 255;
-                                    end;
-                                 end loop;
+                                       From := From + 3;
+                                       To := To + Gap;
+                                    end loop;
+                                 end;
                               else
                                  for Column in 0 .. Columns - 1 loop
                                     Convert (Line, Column, P.X0 + Column * P.DX, Y);

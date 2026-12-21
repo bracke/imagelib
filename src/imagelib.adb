@@ -643,10 +643,126 @@ package body Imagelib is
          end loop;
       end Narrow;
 
+      --  An opaque picture -- a photo, most pictures -- needs no alpha
+      --  weighting, and is scaled in whole numbers: each span's weights
+      --  in 2 ** 14ths summing to exactly that, the horizontal pass's sums
+      --  kept whole, the vertical pass rounding once at the end.
+      Fraction : constant := 2 ** 14;
+      type Fixed_Weights is array (Natural range <>) of Integer;
+      type Fixed_Span (Count : Natural) is record
+         First   : Natural := 0;
+         Weights : Fixed_Weights (0 .. Count) := [others => 0];
+      end record;
+      type Fixed_Span_Access is access Fixed_Span;
+      type Fixed_Table is array (Positive range <>) of Fixed_Span_Access;
+      type Sum_Array is array (Natural range <>) of Integer;
+      type Sum_Access is access Sum_Array;
+      procedure Free is new Ada.Unchecked_Deallocation (Fixed_Span, Fixed_Span_Access);
+      procedure Free is new Ada.Unchecked_Deallocation (Sum_Array, Sum_Access);
+      Opaque     : Boolean := True;
+      Fixed_Cols : Fixed_Table (1 .. Width);
+      Sums       : Sum_Access;
+
+      function Fixed_Of (S : Span) return Fixed_Span is
+         Result : Fixed_Span (S.Count);
+         Total  : Integer := 0;
+         Most   : Natural := 0;
+      begin
+         Result.First := S.First;
+         for K in 0 .. S.Count loop
+            Result.Weights (K) := Integer (S.Weights (K) * Float (Fraction));
+            Total := Total + Result.Weights (K);
+            if Result.Weights (K) > Result.Weights (Most) then
+               Most := K;
+            end if;
+         end loop;
+         --  What rounding lost or added goes to the heaviest source.
+         Result.Weights (Most) := Result.Weights (Most) + (Fraction - Total);
+         return Result;
+      end Fixed_Of;
+
+      procedure Check_Opaque (Pixels : Byte_Array) is
+         I : Offset := Pixels'First + 3;
+      begin
+         while I <= Pixels'Last loop
+            if Pixels (I) /= 255 then
+               Opaque := False;
+               return;
+            end if;
+            I := I + 4;
+         end loop;
+      end Check_Opaque;
+
+      procedure Widen_Opaque (Pixels : Byte_Array) is
+         pragma Suppress (Index_Check);
+         pragma Suppress (Overflow_Check);
+         pragma Suppress (Range_Check);
+         Q : Natural := 0;
+      begin
+         for Y in 0 .. SH - 1 loop
+            for X in 1 .. Width loop
+               declare
+                  S     : Fixed_Span renames Fixed_Cols (X).all;
+                  Red   : Integer := 0;
+                  Green : Integer := 0;
+                  Blue  : Integer := 0;
+                  P     : Offset := Pixels'First + Offset (4 * (Y * SW + S.First));
+               begin
+                  for K in 0 .. S.Count loop
+                     Red := Red + S.Weights (K) * Integer (Pixels (P));
+                     Green := Green + S.Weights (K) * Integer (Pixels (P + 1));
+                     Blue := Blue + S.Weights (K) * Integer (Pixels (P + 2));
+                     P := P + 4;
+                  end loop;
+                  Sums (Q) := Red;
+                  Sums (Q + 1) := Green;
+                  Sums (Q + 2) := Blue;
+                  Q := Q + 3;
+               end;
+            end loop;
+         end loop;
+      end Widen_Opaque;
+
+      procedure Narrow_Opaque (Pixels : in out Byte_Array) is
+         pragma Suppress (Index_Check);
+         pragma Suppress (Overflow_Check);
+         pragma Suppress (Range_Check);
+         Half : constant Long_Long_Integer := Long_Long_Integer (Fraction) * Long_Long_Integer (Fraction) / 2;
+         Q    : Offset := Pixels'First;
+      begin
+         for Y in 1 .. Height loop
+            declare
+               S : constant Fixed_Span := Fixed_Of (Span_Of (Y, SH, Height));
+            begin
+               for X in 0 .. Width - 1 loop
+                  for C in 0 .. 2 loop
+                     declare
+                        Acc : Long_Long_Integer := Half;
+                     begin
+                        for K in 0 .. S.Count loop
+                           Acc := Acc + Long_Long_Integer (S.Weights (K))
+                                        * Long_Long_Integer (Sums (3 * ((S.First + K) * Width + X) + C));
+                        end loop;
+                        Pixels (Q + Offset (C)) :=
+                          Byte (Long_Long_Integer'Max
+                                  (0, Long_Long_Integer'Min (255, Acc / (Long_Long_Integer (Fraction) ** 2))));
+                     end;
+                  end loop;
+                  Pixels (Q + 3) := 255;
+                  Q := Q + 4;
+               end loop;
+            end;
+         end loop;
+      end Narrow_Opaque;
+
       procedure Release is
       begin
          Free (Wide);
+         Free (Sums);
          for Column of Columns loop
+            Free (Column);
+         end loop;
+         for Column of Fixed_Cols loop
             Free (Column);
          end loop;
       end Release;
@@ -656,12 +772,22 @@ package body Imagelib is
       elsif SW = Width and then SH = Height then
          return Source;
       end if;
-      Wide := new Float_Array (0 .. 4 * Width * SH - 1);
       for X in Columns'Range loop
          Columns (X) := new Span'(Span_Of (X, SW, Width));
       end loop;
-      Imagelib.Buffers.Query (Source.Pixels, Widen'Access);
-      Imagelib.Buffers.Fill (Result, Width, Height, Narrow'Access);
+      Imagelib.Buffers.Query (Source.Pixels, Check_Opaque'Access);
+      if Opaque then
+         for X in Fixed_Cols'Range loop
+            Fixed_Cols (X) := new Fixed_Span'(Fixed_Of (Columns (X).all));
+         end loop;
+         Sums := new Sum_Array (0 .. 3 * Width * SH - 1);
+         Imagelib.Buffers.Query (Source.Pixels, Widen_Opaque'Access);
+         Imagelib.Buffers.Fill (Result, Width, Height, Narrow_Opaque'Access);
+      else
+         Wide := new Float_Array (0 .. 4 * Width * SH - 1);
+         Imagelib.Buffers.Query (Source.Pixels, Widen'Access);
+         Imagelib.Buffers.Fill (Result, Width, Height, Narrow'Access);
+      end if;
       Release;
       return Result;
    exception

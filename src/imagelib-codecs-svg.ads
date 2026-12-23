@@ -76,12 +76,14 @@ package Imagelib.Codecs.SVG is
    --  @param Bounds What the render may cost.
    --  @param Result The pixels when Status is Decoded; empty otherwise.
    --  @param Status How the render went.
+   --  @param Links Each a element with an href, where what it draws is.
    procedure Render
      (Data   : Byte_Array;
       Width  : Positive;
       Height : Positive;
       Bounds : Limits;
       Result : out Image;
-      Status : out Outcome);
+      Status : out Outcome;
+      Links  : out Link_Areas.Vector);
 
 end Imagelib.Codecs.SVG;

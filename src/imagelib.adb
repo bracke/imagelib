@@ -288,6 +288,7 @@ package body Imagelib is
      (Data     : Byte_Array;
       Result   : out Image;
       Status   : out Outcome;
+      Links    : out Link_Areas.Vector;
       Max_Side : Natural;
       Bounds   : Limits)
    is
@@ -304,12 +305,13 @@ package body Imagelib is
       else
          Fit (Positive'Max (1, W), Positive'Max (1, H), Max_Side, Fit_W, Fit_H);
       end if;
+      Links.Clear;
       if not Within (Fit_W, Fit_H, Bounds) then
          Result := (others => <>);
          Status := Over_Limit;
          return;
       end if;
-      Imagelib.Codecs.SVG.Render (Data, Fit_W, Fit_H, Bounds, Result, Status);
+      Imagelib.Codecs.SVG.Render (Data, Fit_W, Fit_H, Bounds, Result, Status, Links);
    end Render_SVG;
 
    --  Source turned as Turn says, to be seen upright.
@@ -359,12 +361,28 @@ package body Imagelib is
       Bounds   : Limits := Default_Limits;
       Orient   : Boolean := True)
    is
+      Links : Link_Areas.Vector;
+   begin
+      Decode (Data, Result, Status, Links, Max_Side, Upscale, Bounds, Orient);
+   end Decode;
+
+   procedure Decode
+     (Data     : Byte_Array;
+      Result   : out Image;
+      Status   : out Outcome;
+      Links    : out Link_Areas.Vector;
+      Max_Side : Natural := 0;
+      Upscale  : Boolean := False;
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True)
+   is
       Kind : constant Format := Detect (Data);
       Turn : Imagelib.Codecs.Orientation := 1;
       --  The image's own size where a codec hands over a smaller one (JPEG).
       Full_W, Full_H : Natural := 0;
    begin
       Result := (others => <>);
+      Links.Clear;
       if Data'Length > Offset (Bounds.Max_Input_Bytes) then
          Status := Over_Limit;
          return;
@@ -385,7 +403,7 @@ package body Imagelib is
                      Status := Malformed;
                      return;
                   end if;
-                  Render_SVG (Text.all, Result, Status, Max_Side, Bounds);
+                  Render_SVG (Text.all, Result, Status, Links, Max_Side, Bounds);
                   Imagelib.Buffers.Free (Text);
                exception
                   when others =>
@@ -393,7 +411,10 @@ package body Imagelib is
                      raise;
                end;
             else
-               Render_SVG (Data, Result, Status, Max_Side, Bounds);
+               Render_SVG (Data, Result, Status, Links, Max_Side, Bounds);
+            end if;
+            if Status /= Decoded then
+               Links.Clear;
             end if;
             return;
          when PNG  => Imagelib.Codecs.PNG.Decode (Data, Bounds, Result, Status);

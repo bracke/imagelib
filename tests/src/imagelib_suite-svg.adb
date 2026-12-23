@@ -1,3 +1,4 @@
+with Ada.Containers;
 with Ada.Calendar;
 with Ada.Directories;
 with Ada.Environment_Variables;
@@ -46,6 +47,7 @@ package body Imagelib_Suite.SVG is
    procedure Test_Features (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Extent (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_SVGZ (T : in out AUnit.Test_Cases.Test_Case'Class);
+   procedure Test_Links (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Refused (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Truncated (T : in out AUnit.Test_Cases.Test_Case'Class);
    procedure Test_Speed (T : in out AUnit.Test_Cases.Test_Case'Class);
@@ -61,6 +63,8 @@ package body Imagelib_Suite.SVG is
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Extent'Access, "the declared size: units, viewBox, one side from the other");
       AUnit.Test_Cases.Registration.Register_Routine (T, Test_SVGZ'Access, "a gzipped SVG draws as the SVG does");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T, Test_Links'Access, "a drawing's links: where each a element draws, at the size drawn");
       AUnit.Test_Cases.Registration.Register_Routine
         (T, Test_Refused'Access, "malformed XML, bombs, cycles and huge sizes are refused or bounded");
       AUnit.Test_Cases.Registration.Register_Routine
@@ -327,6 +331,50 @@ package body Imagelib_Suite.SVG is
                  "fitted to 190, got" & Img.Width'Image & Img.Height'Image);
       end;
    end Test_Extent;
+
+   procedure Test_Links (T : in out AUnit.Test_Cases.Test_Case'Class) is
+      pragma Unreferenced (T);
+      use type Ada.Containers.Count_Type;
+      Img    : Imagelib.Image;
+      Status : Imagelib.Outcome;
+      Links  : Imagelib.Link_Areas.Vector;
+
+      function Near (A, B : Float) return Boolean is (abs (A - B) < 0.01);
+   begin
+      --  Drawn at twice its size: a rectangle, a transformed group, a link
+      --  that draws nothing, one without an href, and a nested one.
+      Imagelib.Decode
+        (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' "
+                & "width='100' height='50'>"
+                & "<a href='#one' transform='translate(5 0)'><rect x='10' y='5' width='20' height='10'/></a>"
+                & "<g transform='translate(50 0)'><a xlink:href=' b.xhtml#two '>"
+                & "<circle cx='10' cy='20' r='5'/><rect x='30' y='30' width='5' height='5'/></a></g>"
+                & "<a href='empty'/><a><rect width='5' height='5'/></a>"
+                & "<a href='outer'><a href='inner'><rect x='0' y='40' width='4' height='4'/></a></a>"
+                & "</svg>"),
+         Img, Status, Links, Max_Side => 200);
+      Assert (Status = Imagelib.Decoded and then Img.Width = 200 and then Img.Height = 100, "drawn at 200");
+      Assert (Links.Length = 4, "four links, got" & Links.Length'Image);
+      Assert (Ada.Strings.Unbounded.To_String (Links (1).Href) = "#one"
+              and then Near (Links (1).X0, 30.0) and then Near (Links (1).Y0, 10.0)
+              and then Near (Links (1).X1, 70.0) and then Near (Links (1).Y1, 30.0),
+              "a rectangle's, moved by the link's transform and scaled, got" & Links (1).X0'Image
+              & Links (1).Y0'Image & Links (1).X1'Image & Links (1).Y1'Image);
+      Assert (Ada.Strings.Unbounded.To_String (Links (2).Href) = "b.xhtml#two"
+              and then Near (Links (2).X0, 110.0) and then Near (Links (2).Y0, 30.0)
+              and then Near (Links (2).X1, 170.0) and then Near (Links (2).Y1, 70.0),
+              "around all it draws, transformed, its xlink:href trimmed, got" & Links (2).X0'Image
+              & Links (2).Y0'Image & Links (2).X1'Image & Links (2).Y1'Image);
+      Assert (Ada.Strings.Unbounded.To_String (Links (3).Href) = "outer"
+              and then Ada.Strings.Unbounded.To_String (Links (4).Href) = "inner"
+              and then Near (Links (4).Y0, 80.0) and then Near (Links (4).X1, 8.0),
+              "nested: the inner one last, drawn above");
+      Imagelib.Decode (S.Read ("svg/arcs.svg"), Img, Status, Links);
+      Assert (Status = Imagelib.Decoded and then Links.Is_Empty, "a drawing without links");
+      Imagelib.Decode (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><a href='x'><rect "
+                              & "width='1' height='1'/></a>"), Img, Status, Links);
+      Assert (Status /= Imagelib.Decoded and then Links.Is_Empty, "none where it is not decoded");
+   end Test_Links;
 
    procedure Test_SVGZ (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);

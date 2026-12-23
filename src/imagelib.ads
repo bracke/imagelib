@@ -1,5 +1,6 @@
 with Ada.Containers.Vectors;
 with Ada.Streams;
+with Ada.Strings.Unbounded;
 
 --  Images decoded to RGBA, in Ada, with no C library: the raster formats a
 --  desktop application meets -- PNG, JPEG, GIF, BMP, ICO, PNM, XPM, TIFF
@@ -106,6 +107,16 @@ package Imagelib is
       Height : out Natural;
       Orient : Boolean := True) return Boolean;
 
+   --  A link in an SVG drawing: an a element's href, as written, and the
+   --  box around what it draws, in the pixels of the image it came with
+   --  (X0, Y0 its top left, X1, Y1 its bottom right; it may reach past
+   --  them). Links that come later in the document are drawn above.
+   type Link_Area is record
+      Href           : Ada.Strings.Unbounded.Unbounded_String;
+      X0, Y0, X1, Y1 : Float := 0.0;
+   end record;
+   package Link_Areas is new Ada.Containers.Vectors (Positive, Link_Area);
+
    --  Decode an encoded image held in memory.
    --
    --  With Max_Side 0 a raster comes back at its own size and an SVG at its
@@ -132,6 +143,22 @@ package Imagelib is
      (Data     : Byte_Array;
       Result   : out Image;
       Status   : out Outcome;
+      Max_Side : Natural := 0;
+      Upscale  : Boolean := False;
+      Bounds   : Limits := Default_Limits;
+      Orient   : Boolean := True);
+
+   --  Decode, and give an SVG drawing's links where it is drawn: each a
+   --  element with an href that draws something, in document order. Other
+   --  formats have none.
+   --
+   --  @param Links The drawing's links when Status is Decoded; empty
+   --    otherwise.
+   procedure Decode
+     (Data     : Byte_Array;
+      Result   : out Image;
+      Status   : out Outcome;
+      Links    : out Link_Areas.Vector;
       Max_Side : Natural := 0;
       Upscale  : Boolean := False;
       Bounds   : Limits := Default_Limits;

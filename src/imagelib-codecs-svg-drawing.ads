@@ -24,7 +24,10 @@ private package Imagelib.Codecs.SVG.Drawing is
    --  @param Bounds What decoding an embedded picture may cost.
    --  @param Result The pixels when Status is Decoded.
    --  @param Status How the drawing went.
+   --  @param Links Each a element with an href that draws something, the
+   --    box around what it draws in pixels, in document order.
    procedure Draw
-     (Doc : XML.Document; Width, Height : Positive; Bounds : Limits; Result : out Image; Status : out Outcome);
+     (Doc : XML.Document; Width, Height : Positive; Bounds : Limits; Result : out Image; Status : out Outcome;
+      Links : out Link_Areas.Vector);
 
 end Imagelib.Codecs.SVG.Drawing;

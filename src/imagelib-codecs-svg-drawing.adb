@@ -397,7 +397,8 @@ package body Imagelib.Codecs.SVG.Drawing is
    package Target_Vectors is new Ada.Containers.Vectors (Positive, Raster.Float_Array_Access, Raster."=");
 
    procedure Draw
-     (Doc : XML.Document; Width, Height : Positive; Bounds : Limits; Result : out Image; Status : out Outcome)
+     (Doc : XML.Document; Width, Height : Positive; Bounds : Limits; Result : out Image; Status : out Outcome;
+      Links : out Link_Areas.Vector)
    is
       W      : constant Natural := Width;
       H      : constant Natural := Height;
@@ -3012,6 +3013,18 @@ package body Imagelib.Codecs.SVG.Drawing is
                elsif Kind = "text" then
                   Effects (N, S, CTM, Text_Content'Access);
                elsif Kind = "g" or else Kind = "a" then
+                  --  A link: where what it draws is, in device pixels.
+                  if Kind = "a" and then Styles.Trim (Get (N, "href")) /= "" then
+                     declare
+                        Box  : constant Rectangle := Content_Bounds (N, CTM, 0);
+                        Href : constant String := Styles.Trim (Get (N, "href"));
+                     begin
+                        if Has_Area (Box) then
+                           Links.Append (Link_Area'(Ada.Strings.Unbounded.To_Unbounded_String (Href),
+                                                    Float (Box.X0), Float (Box.Y0), Float (Box.X1), Float (Box.Y1)));
+                        end if;
+                     end;
+                  end if;
                   Effects (N, S, CTM, Children'Access);
                else
                   Effects (N, S, CTM, Shape'Access);
@@ -3028,6 +3041,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       Root : constant Node_Id := XML.Root (Doc);
    begin
       Result := (others => <>);
+      Links.Clear;
       Status := Malformed;
       if Root = No_Node or else not Is_SVG (Root, "svg") then
          return;

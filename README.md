@@ -13,7 +13,9 @@ pixels as stored; `Extent` reports the size `Decode` will give, so with the
 same `Orient`.
 
 SVG covers what icon themes draw with, filters, patterns, markers and text
-included (see `src/imagelib-codecs-svg.ads`). Text is drawn from the fonts'
+included (see `src/imagelib-codecs-svg.ads`). `Decode` with a `Links` vector
+also gives a drawing's links: each `a` element's href and the box around what
+it draws, in the pixels decoded, so a viewer can follow a click. Text is drawn from the fonts'
 own outlines -- TrueType `glyf`, and CFF or CFF2 charstrings in `.otf` fonts,
 CID-keyed ones included -- read through [textrender](../textrender) (no
 FreeType). Fonts are chosen as fontconfig chooses them for librsvg, without

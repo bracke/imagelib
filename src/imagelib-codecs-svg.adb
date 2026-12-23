@@ -55,13 +55,15 @@ package body Imagelib.Codecs.SVG is
       Height : Positive;
       Bounds : Limits;
       Result : out Image;
-      Status : out Outcome)
+      Status : out Outcome;
+      Links  : out Link_Areas.Vector)
    is
       Text : Text_Access;
       Doc  : XML.Document;
       Ok   : Boolean;
    begin
       Result := (others => <>);
+      Links.Clear;
       if not Within (Width, Height, Bounds) then
          Status := Over_Limit;
          return;
@@ -73,7 +75,7 @@ package body Imagelib.Codecs.SVG is
          Status := Malformed;
          return;
       end if;
-      Drawing.Draw (Doc, Width, Height, Bounds, Result, Status);
+      Drawing.Draw (Doc, Width, Height, Bounds, Result, Status, Links);
    exception
       when Storage_Error =>
          Free (Text);

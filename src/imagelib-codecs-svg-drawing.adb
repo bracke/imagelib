@@ -1392,6 +1392,49 @@ package body Imagelib.Codecs.SVG.Drawing is
       --  The most characters one text element lays out.
       Max_Characters : constant := 100_000;
 
+      --  The element each style of the last text laid out came from, by the
+      --  style's index (Layout_Text's Styles_Used): what a glyph is in.
+      package Node_Vectors is new Ada.Containers.Vectors (Positive, Node_Id);
+      Text_Elements : Node_Vectors.Vector;
+
+      --  What a screen reader may call a link: its aria-label, else the
+      --  character data it holds, white space collapsed, at most 256 bytes.
+      function Link_Name (A : Node_Id) return String is
+         Label  : constant String := Styles.Trim (XML.Get (Doc, A, "aria-label"));
+         Result : Ada.Strings.Unbounded.Unbounded_String;
+         Space  : Boolean := False;
+         procedure Gather (N : Node_Id; Depth : Natural) is
+            C : Node_Id := XML.First_Child (Doc, N);
+         begin
+            while C /= No_Node and then Depth < 32 loop
+               if XML.Is_Text (Doc, C) then
+                  for Ch of XML.Text (Doc, C) loop
+                     exit when Ada.Strings.Unbounded.Length (Result) >= 256;
+                     if Ch in ' ' | ASCII.HT | ASCII.LF | ASCII.CR then
+                        Space := Ada.Strings.Unbounded.Length (Result) > 0;
+                     else
+                        if Space then
+                           Ada.Strings.Unbounded.Append (Result, ' ');
+                           Space := False;
+                        end if;
+                        Ada.Strings.Unbounded.Append (Result, Ch);
+                     end if;
+                  end loop;
+               elsif not XML.Is_Foreign (Doc, C) and then XML.Name (Doc, C) in "text" | "tspan" | "textPath" | "a" | "g"
+               then
+                  Gather (C, Depth + 1);
+               end if;
+               C := XML.Next_Sibling (Doc, C);
+            end loop;
+         end Gather;
+      begin
+         if Label /= "" then
+            return (if Label'Length > 256 then Label (Label'First .. Label'First + 255) else Label);
+         end if;
+         Gather (A, 0);
+         return Ada.Strings.Unbounded.To_String (Result);
+      end Link_Name;
+
       --  Lay a text element out as librsvg does: its character data,
       --  white space normalised per xml:space, cut into chunks where a
       --  character is positioned absolutely, each chunk anchored by
@@ -1541,6 +1584,7 @@ package body Imagelib.Codecs.SVG.Drawing is
             end if;
             Visits := Visits - 1;
             Styles_Used.Append (NS);
+            Text_Elements.Append (N);
             Index := Positive (Styles_Used.Length);
             while C /= No_Node loop
                if XML.Is_Text (Doc, C) then
@@ -1795,6 +1839,7 @@ package body Imagelib.Codecs.SVG.Drawing is
       begin
          Glyphs.Clear;
          Styles_Used.Clear;
+         Text_Elements.Clear;
          Walk (T, S, 0);
          if Chars.Is_Empty then
             return;
@@ -1960,6 +2005,61 @@ package body Imagelib.Codecs.SVG.Drawing is
                      end if;
                   end if;
                   First := Last + 1;
+               end;
+            end loop;
+         end;
+         --  Its links: each a with an href in it, around its glyphs.
+         declare
+            type Text_Link is record
+               A    : Node_Id := No_Node;
+               Area : Path;
+            end record;
+            package Text_Links is new Ada.Containers.Vectors (Positive, Text_Link);
+            Found : Text_Links.Vector;
+            function Link_Of (E : Node_Id) return Node_Id is
+               C : Node_Id := E;
+            begin
+               while C /= No_Node and then C /= N loop
+                  if not XML.Is_Foreign (Doc, C) and then XML.Name (Doc, C) = "a"
+                    and then Styles.Trim (Get (C, "href")) /= ""
+                  then
+                     return C;
+                  end if;
+                  C := XML.Parent (Doc, C);
+               end loop;
+               return No_Node;
+            end Link_Of;
+         begin
+            for G of Glyphs loop
+               declare
+                  A : constant Node_Id :=
+                    (if G.Style <= Text_Elements.Last_Index then Link_Of (Text_Elements (G.Style)) else No_Node);
+                  At_Link : Natural := 0;
+               begin
+                  if A /= No_Node then
+                     for K in 1 .. Found.Last_Index loop
+                        if Found (K).A = A then
+                           At_Link := K;
+                        end if;
+                     end loop;
+                     if At_Link = 0 then
+                        Found.Append (Text_Link'(A, others => <>));
+                        At_Link := Found.Last_Index;
+                     end if;
+                     Glyph_Path (G, Found (At_Link).Area);
+                  end if;
+               end;
+            end loop;
+            for L of Found loop
+               declare
+                  Area : constant Rectangle := Geometry.Bounds (L.Area, CTM);
+               begin
+                  if Has_Area (Area) then
+                     Links.Append (Link_Area'(Ada.Strings.Unbounded.To_Unbounded_String
+                                                (Styles.Trim (Get (L.A, "href"))),
+                                              Float (Area.X0), Float (Area.Y0), Float (Area.X1), Float (Area.Y1),
+                                              Ada.Strings.Unbounded.To_Unbounded_String (Link_Name (L.A))));
+                  end if;
                end;
             end loop;
          end;
@@ -3021,7 +3121,8 @@ package body Imagelib.Codecs.SVG.Drawing is
                      begin
                         if Has_Area (Box) then
                            Links.Append (Link_Area'(Ada.Strings.Unbounded.To_Unbounded_String (Href),
-                                                    Float (Box.X0), Float (Box.Y0), Float (Box.X1), Float (Box.Y1)));
+                                                    Float (Box.X0), Float (Box.Y0), Float (Box.X1), Float (Box.Y1),
+                                                    Ada.Strings.Unbounded.To_Unbounded_String (Link_Name (N))));
                         end if;
                      end;
                   end if;

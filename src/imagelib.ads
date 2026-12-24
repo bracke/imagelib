@@ -110,10 +110,14 @@ package Imagelib is
    --  A link in an SVG drawing: an a element's href, as written, and the
    --  box around what it draws, in the pixels of the image it came with
    --  (X0, Y0 its top left, X1, Y1 its bottom right; it may reach past
-   --  them). Links that come later in the document are drawn above.
+   --  them). Links that come later in the document are drawn above. An a
+   --  inside a text element is the box around its glyphs. Name: what a
+   --  screen reader may call it, its aria-label or else the text it holds
+   --  (white space collapsed, at most 256 bytes), "" for neither.
    type Link_Area is record
       Href           : Ada.Strings.Unbounded.Unbounded_String;
       X0, Y0, X1, Y1 : Float := 0.0;
+      Name           : Ada.Strings.Unbounded.Unbounded_String;
    end record;
    package Link_Areas is new Ada.Containers.Vectors (Positive, Link_Area);
 

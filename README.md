@@ -15,7 +15,9 @@ same `Orient`.
 SVG covers what icon themes draw with, filters, patterns, markers and text
 included (see `src/imagelib-codecs-svg.ads`). `Decode` with a `Links` vector
 also gives a drawing's links: each `a` element's href and the box around what
-it draws, in the pixels decoded, so a viewer can follow a click. Text is drawn from the fonts'
+it draws (an `a` inside text, around its glyphs), in the pixels decoded, so a
+viewer can follow a click, with a name a screen reader can give it (its
+`aria-label`, or the text it holds). Text is drawn from the fonts'
 own outlines -- TrueType `glyf`, and CFF or CFF2 charstrings in `.otf` fonts,
 CID-keyed ones included -- read through [textrender](../textrender) (no
 FreeType). Fonts are chosen as fontconfig chooses them for librsvg, without

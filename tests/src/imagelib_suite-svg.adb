@@ -332,6 +332,8 @@ package body Imagelib_Suite.SVG is
       end;
    end Test_Extent;
 
+   function Font_Installed (File : String) return Boolean;
+
    procedure Test_Links (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
       use type Ada.Containers.Count_Type;
@@ -369,6 +371,42 @@ package body Imagelib_Suite.SVG is
               and then Ada.Strings.Unbounded.To_String (Links (4).Href) = "inner"
               and then Near (Links (4).Y0, 80.0) and then Near (Links (4).X1, 8.0),
               "nested: the inner one last, drawn above");
+      Assert (Ada.Strings.Unbounded.Length (Links (1).Name) = 0, "a shape's link has no name of its own");
+      --  Named by its aria-label.
+      Imagelib.Decode
+        (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'>"
+                & "<a href='#s' aria-label='  Go there '><rect width='20' height='10'/></a></svg>"),
+         Img, Status, Links);
+      Assert (Links.Length = 1 and then Ada.Strings.Unbounded.To_String (Links (1).Name) = "Go there",
+              "named by its aria-label");
+      --  A link in text: the box around its glyphs, named by them.
+      if Font_Installed ("DejaVuSans.ttf") then
+         Imagelib.Decode
+           (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'>"
+                   & "<text x='10' y='40' font-family='DejaVu Sans' font-size='20'>go <a href=' #t '>"
+                   & "<tspan fill='blue'>here</tspan></a> now <a href='#u'>  two   words </a><a>none</a></text>"
+                   & "</svg>"),
+            Img, Status, Links, Max_Side => 200);
+         Assert (Status = Imagelib.Decoded and then Links.Length = 2, "two links in text, got" & Links.Length'Image);
+         Assert (Ada.Strings.Unbounded.To_String (Links (1).Href) = "#t" and then Links (1).X0 > 30.0
+                 and then Links (1).X1 < 90.0 and then Links (1).X1 - Links (1).X0 > 30.0
+                 and then Links (1).Y0 > 20.0 and then Links (1).Y0 < 30.0 and then Links (1).Y1 <= 41.0,
+                 "around its glyphs, got" & Links (1).X0'Image & Links (1).Y0'Image & Links (1).X1'Image
+                 & Links (1).Y1'Image);
+         Assert (Ada.Strings.Unbounded.To_String (Links (1).Name) = "here"
+                 and then Ada.Strings.Unbounded.To_String (Links (2).Name) = "two words"
+                 and then Links (2).X0 > Links (1).X1,
+                 "named by its text, white space collapsed: " & Ada.Strings.Unbounded.To_String (Links (2).Name));
+         --  A link around a whole text element is one, around all it draws.
+         Imagelib.Decode
+           (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='50'><a href='#all'>"
+                   & "<text x='10' y='40' font-family='DejaVu Sans' font-size='20'>all of it</text></a></svg>"),
+            Img, Status, Links, Max_Side => 200);
+         Assert (Links.Length = 1 and then Ada.Strings.Unbounded.To_String (Links (1).Name) = "all of it",
+                 "a link around a text element, once, got" & Links.Length'Image);
+      else
+         Ada.Text_IO.Put_Line ("SKIPPED links in text: the font DejaVuSans.ttf is not installed");
+      end if;
       Imagelib.Decode (S.Read ("svg/arcs.svg"), Img, Status, Links);
       Assert (Status = Imagelib.Decoded and then Links.Is_Empty, "a drawing without links");
       Imagelib.Decode (Bytes ("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><a href='x'><rect "

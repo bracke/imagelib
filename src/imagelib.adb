@@ -532,6 +532,12 @@ package body Imagelib is
 
    --  The sources of output sample Index, when Source samples become Target:
    --  the source area it covers (shrinking) or its two nearest (growing).
+   --  Every source lies inside: the scaling passes read them all, a weightless
+   --  one too, without index checks. So this is checked in every build.
+   pragma Assertion_Policy (Post => Check);
+   function Span_Of (Index, Source, Target : Positive) return Span
+     with Post => Span_Of'Result.First + Span_Of'Result.Count < Source;
+
    function Span_Of (Index, Source, Target : Positive) return Span is
       Ratio : constant Float := Float (Source) / Float (Target);
    begin
@@ -555,13 +561,16 @@ package body Imagelib is
             Centre : constant Float := (Float (Index) - 0.5) * Ratio - 0.5;
             Left   : constant Integer := Integer (Float'Floor (Centre));
             Frac   : constant Float := Centre - Float (Left);
-            Result : Span (1);
+            --  Past the last sample's centre, or with only one, there is no
+            --  second source.
+            Edge   : constant Boolean := Source = 1 or else Left >= Source - 1;
+            Result : Span (if Edge then 0 else 1);
          begin
-            if Left < 0 then
-               Result.First := 0;
-               Result.Weights := [1.0, 0.0];
-            elsif Left >= Source - 1 then
+            if Edge then
                Result.First := Source - 1;
+               Result.Weights := [0 => 1.0];
+            elsif Left < 0 then
+               Result.First := 0;
                Result.Weights := [1.0, 0.0];
             else
                Result.First := Left;

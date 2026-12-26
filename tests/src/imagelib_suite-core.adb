@@ -106,6 +106,33 @@ package body Imagelib_Suite.Core is
          Assert (Big.Pixels.Element (3) = 255 and then Big.Pixels.Element (4 * 15 + 3) = 0,
                  "the corners keep their own pixels");
       end;
+      --  Growing reads nothing past the last row or column (Span_Of's postcondition), opaque or not, from one
+      --  sample up, and a flat picture stays flat to its edges.
+      for Alpha in Imagelib.Byte range 254 .. 255 loop
+         for SW in 1 .. 4 loop
+            for SH in 1 .. 3 loop
+               declare
+                  Flat : Imagelib.Image := Imagelib.Blank (SW, SH);
+               begin
+                  for I in 0 .. 4 * SW * SH - 1 loop
+                     Flat.Pixels.Replace_Element (I, (if I mod 4 = 3 then Alpha else 200));
+                  end loop;
+                  for W in SW .. SW + 5 loop
+                     for H in SH .. SH + 5 loop
+                        declare
+                           Grown : constant Imagelib.Image := Imagelib.Scale (Flat, W, H);
+                        begin
+                           for I in 0 .. 4 * W * H - 1 loop
+                              Assert (Grown.Pixels.Element (I) = (if I mod 4 = 3 then Alpha else 200),
+                                      "flat" & SW'Image & " x" & SH'Image & " grown to" & W'Image & " x" & H'Image);
+                           end loop;
+                        end;
+                     end loop;
+                  end loop;
+               end;
+            end loop;
+         end loop;
+      end loop;
    end Test_Fit_And_Scale;
 
    procedure Test_Refusals (T : in out AUnit.Test_Cases.Test_Case'Class) is
